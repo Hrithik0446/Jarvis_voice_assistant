@@ -1,0 +1,14 @@
+SpeechRecognition
+python-dotenv
+openai
+google-genai
+edge-tts
+pygame
+sounddevice
+Pillow
+openwakeword
+numpy
+scipy
+torch
+speechbrain
+faster-whisper

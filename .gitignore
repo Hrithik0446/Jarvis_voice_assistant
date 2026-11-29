@@ -1,0 +1,29 @@
+# Environment & Secrets (NEVER commit actual API keys)
+.env
+.env.*
+!.env.example
+
+# Python Virtual Environment
+.venv/
+venv/
+ENV/
+env/
+
+# Bytecode & Caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Audio & Voice Models (Large neural weights & personal biometric prints)
+.voice_models/
+.audio_cache/
+*.npy
+*.wav
+*.mp3
+
+# IDE & OS files
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
