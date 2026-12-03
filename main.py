@@ -1,17 +1,24 @@
 """Jarvis Personal Voice Assistant - Entry Point."""
 
+import asyncio
 import os
 import re
 import queue
 import time
 from dotenv import load_dotenv
 
-from config.settings import SYSTEM_PROMPT, VOICE, WAKE_WORD
+from config.settings import (
+    GEMINI_LIVE_MODEL,
+    GEMINI_LIVE_VOICE,
+    SYSTEM_PROMPT,
+    USE_GEMINI_LIVE,
+    VOICE,
+    WAKE_WORD,
+)
 from core.ai_provider import AssistantAI, AIConfigurationError
 from core.desktop_tools import DesktopController
 from core.wake_word import wait_for_wake_word
 from core.speech import speak
-from core.listener import start_continuous_listener, speech_queue, state, clear_speech_queue
 
 load_dotenv()
 
@@ -77,15 +84,50 @@ def main():
     print("=" * 60)
     print(" JARVIS PERSONAL VOICE ASSISTANT")
     print("=" * 60)
-    print(f"Provider:  {assistant_ai.provider.upper()}")
-    print(f"Model:     {MODEL}")
-    print(f"Voice:     {VOICE}")
-    print(f"Wake word: Hey Jarvis")
+    if USE_GEMINI_LIVE:
+        print("Mode:      GEMINI LIVE (Native Speech-to-Speech + Owner Voice Lock)")
+        print(f"Model:     {GEMINI_LIVE_MODEL}")
+        print(f"Voice:     {GEMINI_LIVE_VOICE}")
+    else:
+        print(f"Provider:  {assistant_ai.provider.upper()}")
+        print(f"Model:     {MODEL}")
+        print(f"Voice:     {VOICE}")
+    print("Wake word: Hey Jarvis")
     print("\nSay 'Hey Jarvis' once to start a conversation.")
     print("Continue speaking normally back-and-forth.")
     print("Say 'go to sleep' or 'goodbye' to pause.")
     print("Say 'quit' or 'exit' to close Jarvis.")
     print("=" * 60)
+
+    if USE_GEMINI_LIVE:
+        from core.live_session import run_live_conversation
+        from core.speaker_id import _init_speaker_model
+
+        # Pre-load ECAPA-TDNN voice biometrics once at startup to avoid first-wake lag
+        _init_speaker_model()
+
+        while True:
+            try:
+                wait_for_wake_word()
+                outcome = asyncio.run(
+                    run_live_conversation(
+                        desktop_controller,
+                        play_greeting=lambda: speak("Yes?"),
+                    )
+                )
+                if outcome == "exit":
+                    print("\n Goodbye!")
+                    return
+                print("\n Conversation paused. Waiting for 'Hey Jarvis'...")
+            except KeyboardInterrupt:
+                print("\n\n Jarvis stopped.")
+                break
+            except Exception as e:
+                print(f"\n Unexpected error: {e}")
+                print("Returning to wake-word standby...")
+        return
+
+    from core.listener import start_continuous_listener, speech_queue, state, clear_speech_queue
 
     while True:
         try:

@@ -40,6 +40,12 @@ SPEAKER_MODEL_DIR = BASE_DIR / ".voice_models" / "ecapa"
 VOICE = os.getenv("TTS_VOICE", "en-US-JennyNeural")
 TTS_RATE = "+10%"
 
+# Gemini Live API (Real-Time Native Speech-to-Speech)
+USE_GEMINI_LIVE = os.getenv("USE_GEMINI_LIVE", "true").lower() in ("true", "1", "yes")
+GEMINI_LIVE_MODEL = os.getenv("GEMINI_LIVE_MODEL", "gemini-3.1-flash-live-preview")
+GEMINI_LIVE_VOICE = os.getenv("GEMINI_LIVE_VOICE", "Aoede")
+LIVE_IDLE_TIMEOUT_SECONDS = int(os.getenv("LIVE_IDLE_TIMEOUT_SECONDS", "300"))
+
 # Human-like Conversational Persona
 SYSTEM_PROMPT = (
     "You are Jarvis, a companion voice assistant with a genuine, warm, and natural personality. "

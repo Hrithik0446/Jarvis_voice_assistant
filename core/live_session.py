@@ -1,0 +1,571 @@
+"""Gemini Live API real-time speech-to-speech session with per-turn ECAPA-TDNN voice lock."""
+
+from __future__ import annotations
+
+import asyncio
+import collections
+import os
+import re
+import threading
+import time
+from typing import Callable
+import numpy as np
+import scipy.signal as signal
+import sounddevice as sd
+from google import genai
+from google.genai import types
+
+from config.settings import (
+    BARGE_IN_ENERGY_THRESHOLD,
+    GEMINI_LIVE_MODEL,
+    GEMINI_LIVE_VOICE,
+    LIVE_IDLE_TIMEOUT_SECONDS,
+    SAMPLE_RATE,
+    STT_ENERGY_THRESHOLD,
+    STT_PAUSE_THRESHOLD,
+    SYSTEM_PROMPT,
+)
+from core.desktop_tools import DesktopController
+from core.speaker_id import _init_speaker_model, verify_speaker
+
+FRAME_SAMPLES = 480  # 30 ms at 16 kHz
+FRAME_SECONDS = FRAME_SAMPLES / SAMPLE_RATE
+OUTPUT_SAMPLE_RATE = 24000
+MAX_RECONNECT_ATTEMPTS = 3
+
+
+class PCMAudioPlayer:
+    """Lock-free/thread-safe 24 kHz PCM streaming audio player with instant barge-in clear."""
+
+    def __init__(self, samplerate: int = OUTPUT_SAMPLE_RATE):
+        self._lock = threading.Lock()
+        self._buf = bytearray()
+        self.is_playing = False
+        self._stream = sd.RawOutputStream(
+            samplerate=samplerate,
+            channels=1,
+            dtype="int16",
+            blocksize=1024,
+            callback=self._callback,
+        )
+
+    def _callback(self, outdata, frames, time_info, status):
+        bytes_needed = frames * 2  # int16 mono
+        with self._lock:
+            buf_len = len(self._buf)
+            if buf_len >= bytes_needed:
+                outdata[:] = self._buf[:bytes_needed]
+                del self._buf[:bytes_needed]
+                self.is_playing = True
+            elif buf_len > 0:
+                outdata[:buf_len] = self._buf
+                outdata[buf_len:] = b"\x00" * (bytes_needed - buf_len)
+                self._buf.clear()
+                self.is_playing = True
+            else:
+                outdata[:] = b"\x00" * bytes_needed
+                self.is_playing = False
+
+    def start(self):
+        self._stream.start()
+
+    def stop(self):
+        self.clear()
+        try:
+            self._stream.stop()
+            self._stream.close()
+        except Exception:
+            pass
+
+    def enqueue(self, pcm_bytes: bytes):
+        with self._lock:
+            self._buf.extend(pcm_bytes)
+            self.is_playing = True
+
+    def clear(self):
+        with self._lock:
+            self._buf.clear()
+            self.is_playing = False
+
+
+def _is_sleep_phrase(text: str) -> bool:
+    if not text:
+        return False
+    cmd = re.sub(r"[^\w\s]", "", text.lower()).strip()
+    sleep_phrases = {
+        "goodbye", "good bye", "go to sleep", "go sleep", "sleep now",
+        "you can sleep", "stop listening", "that is all", "thats all",
+        "that is it", "thats it", "bye jarvis", "goodbye jarvis", "bye",
+    }
+    return cmd in sleep_phrases or cmd.startswith(
+        ("go to sleep", "sleep now", "stop listening", "you can sleep")
+    )
+
+
+def _is_exit_phrase(text: str) -> bool:
+    if not text:
+        return False
+    cmd = re.sub(r"[^\w\s]", "", text.lower()).strip()
+    return cmd in {
+        "quit", "exit", "quit jarvis", "exit jarvis", "close jarvis", "shutdown jarvis"
+    }
+
+
+def _safe_enqueue_frame(in_queue: asyncio.Queue[bytes], frame_bytes: bytes):
+    """Put a mic frame into the bounded queue, dropping the oldest frame if full."""
+    if in_queue.full():
+        try:
+            in_queue.get_nowait()
+        except asyncio.QueueEmpty:
+            pass
+    try:
+        in_queue.put_nowait(frame_bytes)
+    except asyncio.QueueFull:
+        pass
+
+
+async def run_live_conversation(
+    desktop_controller: DesktopController,
+    play_greeting: Callable[[], None] | None = None,
+) -> str:
+    """Run one active wake-word conversation using Gemini Live + Option 1 Voice Lock.
+
+    Returns:
+        "sleep" if user asked to pause/sleep (or idle timeout), or "exit" if user asked to quit.
+    """
+    api_key = os.getenv("GEMINI_API_KEY") or os.getenv("AI_API_KEY")
+    if not api_key:
+        raise RuntimeError("GEMINI_API_KEY is missing in .env")
+
+    loop = asyncio.get_running_loop()
+    await loop.run_in_executor(None, _init_speaker_model)
+
+    # Play greeting ("Yes?") in parallel while WebSocket connects
+    greeting_future = None
+    if play_greeting is not None:
+        greeting_future = loop.run_in_executor(None, play_greeting)
+
+    session_outcome = {"action": None}  # "sleep" | "exit"
+
+    def run_desktop_action(command: str, confirmed: bool = False) -> str:
+        """Execute a Windows desktop action (open/close apps, websites, volume, screenshot, lock, shutdown).
+
+        Args:
+            command: Natural-language desktop command, e.g. 'open chrome', 'volume up', 'close notepad', 'take screenshot'.
+            confirmed: Set to True ONLY after the user explicitly says 'confirm' for a destructive action.
+        """
+        action = desktop_controller.parse(command)
+        if not action:
+            return f"No matching desktop action found for '{command}'."
+        if action.needs_confirmation and not confirmed:
+            return (
+                "CONFIRMATION_REQUIRED: This action can close work or change computer state. "
+                "Ask the user to say confirm to continue or cancel to stop."
+            )
+        return desktop_controller.execute(action)
+
+    def pause_assistant() -> str:
+        """Pause Jarvis and return to wake-word standby when the user says goodbye or go to sleep."""
+        session_outcome["action"] = "sleep"
+        return "Conversation paused. Say a brief goodbye."
+
+    def exit_assistant() -> str:
+        """Shut down Jarvis completely when the user says quit or exit."""
+        session_outcome["action"] = "exit"
+        return "Shutting down. Say a brief goodbye."
+
+    live_instructions = (
+        f"{SYSTEM_PROMPT}\n\n"
+        "You have access to Windows desktop control tools via run_desktop_action. "
+        "Whenever the user asks to open or close an app, open a website, search the web, "
+        "take a screenshot, adjust volume, mute, lock the PC, or shut down, call run_desktop_action. "
+        "If run_desktop_action returns CONFIRMATION_REQUIRED, ask the user to say confirm or cancel, "
+        "and only call run_desktop_action again with confirmed=True if they confirm. "
+        "If the user says goodbye or go to sleep, call pause_assistant. "
+        "If the user says quit or exit, call exit_assistant."
+    )
+
+    client = genai.Client(api_key=api_key, http_options={"api_version": "v1beta"})
+    config = types.LiveConnectConfig(
+        response_modalities=[types.Modality.AUDIO],
+        system_instruction=live_instructions,
+        input_audio_transcription=types.AudioTranscriptionConfig(),
+        output_audio_transcription=types.AudioTranscriptionConfig(),
+        speech_config=types.SpeechConfig(
+            voice_config=types.VoiceConfig(
+                prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=GEMINI_LIVE_VOICE)
+            )
+        ),
+        tools=[run_desktop_action, pause_assistant, exit_assistant],
+    )
+
+    try:
+        player = PCMAudioPlayer(samplerate=OUTPUT_SAMPLE_RATE)
+        player.start()
+    except sd.PortAudioError as e:
+        print(f"\n [Audio Error] Could not open speaker output device: {e}")
+        return "sleep"
+
+    in_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=250)
+
+    def mic_callback(indata, frames, time_info, status):
+        if loop.is_closed():
+            return
+        try:
+            loop.call_soon_threadsafe(_safe_enqueue_frame, in_queue, bytes(indata))
+        except RuntimeError:
+            pass
+
+    try:
+        mic_stream = sd.RawInputStream(
+            samplerate=SAMPLE_RATE,
+            channels=1,
+            dtype="int16",
+            blocksize=FRAME_SAMPLES,
+            callback=mic_callback,
+        )
+    except sd.PortAudioError as e:
+        print(f"\n [Audio Error] Could not open microphone input device: {e}")
+        player.stop()
+        return "sleep"
+
+    # 4th-order Butterworth high-pass filter at 220 Hz (fan noise immunity)
+    filter_b, filter_a = signal.butter(4, 220, btype="highpass", fs=SAMPLE_RATE)
+    filter_zi = signal.lfilter_zi(filter_b, filter_a) * 0.0
+
+    reconnect_attempts = 0
+    last_activity = time.monotonic()
+
+    try:
+        mic_stream.start()
+
+        while session_outcome["action"] is None and reconnect_attempts <= MAX_RECONNECT_ATTEMPTS:
+            stop_event = asyncio.Event()
+            model_responding = {"active": False}
+
+            try:
+                async with client.aio.live.connect(model=GEMINI_LIVE_MODEL, config=config) as session:
+                    if greeting_future is not None:
+                        try:
+                            await greeting_future
+                        except Exception:
+                            pass
+                        greeting_future = None
+
+                    # Clear any mic frames captured while "Yes?" was playing
+                    while not in_queue.empty():
+                        try:
+                            in_queue.get_nowait()
+                        except asyncio.QueueEmpty:
+                            break
+
+                    reconnect_attempts = 0
+                    last_activity = time.monotonic()
+                    print("\n [Gemini Live] Connected! Listening... (Owner Voice Lock active)")
+
+                    async def mic_sender_loop():
+                        nonlocal filter_zi, last_activity
+                        state_name = "IDLE"
+                        pre_roll: collections.deque[bytes] = collections.deque(maxlen=12)  # 360 ms
+                        flush_frames: list[bytes] = []
+                        speech_only_frames: list[bytes] = []
+                        silence_count = 0
+                        stream_batch: list[bytes] = []
+                        pause_frames_limit = max(
+                            15, int(min(STT_PAUSE_THRESHOLD, 0.90) / FRAME_SECONDS)
+                        )
+
+                        while not stop_event.is_set():
+                            # Check 5-minute idle auto-sleep timer when neither user nor model is active
+                            if (
+                                state_name == "IDLE"
+                                and not player.is_playing
+                                and not model_responding["active"]
+                                and (time.monotonic() - last_activity) >= LIVE_IDLE_TIMEOUT_SECONDS
+                            ):
+                                print(
+                                    f"\n [Idle Timeout] {LIVE_IDLE_TIMEOUT_SECONDS // 60} minutes of "
+                                    "inactivity — returning to wake-word standby."
+                                )
+                                session_outcome["action"] = "sleep"
+                                stop_event.set()
+                                break
+
+                            try:
+                                frame_bytes = await asyncio.wait_for(in_queue.get(), timeout=0.2)
+                            except asyncio.TimeoutError:
+                                continue
+
+                            frame_np = np.frombuffer(frame_bytes, dtype=np.int16).astype(np.float32)
+                            filtered_np, filter_zi = signal.lfilter(
+                                filter_b, filter_a, frame_np, zi=filter_zi
+                            )
+                            filtered_rms = float(np.sqrt(np.mean(filtered_np ** 2)))
+
+                            active_thresh = (
+                                BARGE_IN_ENERGY_THRESHOLD if player.is_playing else STT_ENERGY_THRESHOLD
+                            )
+                            is_loud = filtered_rms > active_thresh
+
+                            if state_name == "IDLE":
+                                pre_roll.append(frame_bytes)
+                                if is_loud:
+                                    state_name = "VERIFYING"
+                                    flush_frames = list(pre_roll) + [frame_bytes]
+                                    speech_only_frames = [frame_bytes]
+                                    silence_count = 0
+
+                            elif state_name == "VERIFYING":
+                                flush_frames.append(frame_bytes)
+                                speech_only_frames.append(frame_bytes)
+                                if is_loud:
+                                    silence_count = 0
+                                else:
+                                    silence_count += 1
+
+                                enough_speech = len(speech_only_frames) >= 14  # ~420 ms
+                                # 11 frames (~330 ms) pause avoids splitting mid-sentence hesitations
+                                short_utterance_ended = (
+                                    silence_count >= 11 and len(speech_only_frames) >= 6
+                                )
+
+                                if silence_count >= 8 and len(speech_only_frames) < 6:
+                                    # Brief click/pop (< 180 ms), ignore
+                                    state_name = "IDLE"
+                                    flush_frames.clear()
+                                    speech_only_frames.clear()
+                                    continue
+
+                                if enough_speech or short_utterance_ended:
+                                    pcm_check = np.frombuffer(
+                                        b"".join(speech_only_frames), dtype=np.int16
+                                    )
+                                    is_owner, score = await loop.run_in_executor(
+                                        None, verify_speaker, pcm_check
+                                    )
+
+                                    # Drain any frames that arrived during ECAPA-TDNN check
+                                    drained = []
+                                    while not in_queue.empty():
+                                        try:
+                                            drained.append(in_queue.get_nowait())
+                                        except asyncio.QueueEmpty:
+                                            break
+
+                                    if is_owner:
+                                        last_activity = time.monotonic()
+                                        flush_frames.extend(drained)
+                                        if player.is_playing or model_responding["active"]:
+                                            player.clear()
+                                            print(
+                                                f"\n [Conversational Barge-in] Owner verified "
+                                                f"(similarity: {score:.2f}) - stopped playback!"
+                                            )
+                                        else:
+                                            print(
+                                                f"\n [Voice ID] Owner verified (similarity: {score:.2f})"
+                                            )
+
+                                        payload = b"".join(flush_frames)
+                                        await session.send_realtime_input(
+                                            audio=types.Blob(
+                                                data=payload, mime_type="audio/pcm;rate=16000"
+                                            )
+                                        )
+                                        flush_frames.clear()
+                                        speech_only_frames.clear()
+
+                                        if short_utterance_ended:
+                                            await session.send_realtime_input(audio_stream_end=True)
+                                            state_name = "IDLE"
+                                        else:
+                                            state_name = "STREAMING"
+                                            silence_count = 0
+                                            stream_batch.clear()
+                                    else:
+                                        if not player.is_playing:
+                                            print(
+                                                f"\n [Voice ID] Speech ignored (similarity: {score:.2f})"
+                                            )
+                                        flush_frames.clear()
+                                        speech_only_frames.clear()
+                                        state_name = "IDLE"
+
+                            elif state_name == "STREAMING":
+                                last_activity = time.monotonic()
+                                stream_batch.append(frame_bytes)
+                                if is_loud:
+                                    silence_count = 0
+                                else:
+                                    silence_count += 1
+
+                                if len(stream_batch) >= 3 or silence_count >= pause_frames_limit:
+                                    await session.send_realtime_input(
+                                        audio=types.Blob(
+                                            data=b"".join(stream_batch),
+                                            mime_type="audio/pcm;rate=16000",
+                                        )
+                                    )
+                                    stream_batch.clear()
+
+                                if silence_count >= pause_frames_limit:
+                                    await session.send_realtime_input(audio_stream_end=True)
+                                    state_name = "IDLE"
+                                    silence_count = 0
+
+                    async def receiver_loop():
+                        nonlocal last_activity
+                        user_buf: list[str] = []
+                        model_buf: list[str] = []
+                        turn_start: float | None = None
+                        first_audio_logged = False
+
+                        while not stop_event.is_set():
+                            async for resp in session.receive():
+                                if stop_event.is_set():
+                                    break
+
+                                if resp.tool_call:
+                                    last_activity = time.monotonic()
+                                    responses = []
+                                    for fc in resp.tool_call.function_calls:
+                                        args = fc.args or {}
+                                        print(f"\n [Tool] {fc.name}({args})")
+                                        if fc.name == "run_desktop_action":
+                                            res = await loop.run_in_executor(
+                                                None,
+                                                lambda a=args: run_desktop_action(
+                                                    a.get("command", ""),
+                                                    bool(a.get("confirmed", False)),
+                                                ),
+                                            )
+                                        elif fc.name == "pause_assistant":
+                                            res = pause_assistant()
+                                        elif fc.name == "exit_assistant":
+                                            res = exit_assistant()
+                                        else:
+                                            res = "Unknown tool."
+                                        responses.append(
+                                            types.FunctionResponse(
+                                                name=fc.name, id=fc.id, response={"result": res}
+                                            )
+                                        )
+                                    await session.send_tool_response(function_responses=responses)
+                                    continue
+
+                                sc = resp.server_content
+                                if not sc:
+                                    continue
+
+                                if sc.interrupted:
+                                    player.clear()
+                                    model_responding["active"] = False
+                                    model_buf.clear()
+
+                                if sc.input_transcription and sc.input_transcription.text:
+                                    last_activity = time.monotonic()
+                                    user_buf.append(sc.input_transcription.text)
+                                    if turn_start is None:
+                                        turn_start = time.time()
+                                        first_audio_logged = False
+
+                                if sc.output_transcription and sc.output_transcription.text:
+                                    last_activity = time.monotonic()
+                                    if user_buf:
+                                        full_user = "".join(user_buf).strip()
+                                        user_buf.clear()
+                                        if full_user:
+                                            print(f"\n You: {full_user}")
+                                            if _is_exit_phrase(full_user):
+                                                session_outcome["action"] = "exit"
+                                            elif _is_sleep_phrase(full_user):
+                                                session_outcome["action"] = "sleep"
+                                    model_buf.append(sc.output_transcription.text)
+
+                                if sc.model_turn:
+                                    last_activity = time.monotonic()
+                                    model_responding["active"] = True
+                                    for part in sc.model_turn.parts:
+                                        if part.inline_data and part.inline_data.data:
+                                            if not first_audio_logged and turn_start is not None:
+                                                print(
+                                                    f" [Live Latency] {time.time() - turn_start:.2f}s"
+                                                )
+                                                first_audio_logged = True
+                                            player.enqueue(part.inline_data.data)
+
+                                if sc.turn_complete:
+                                    last_activity = time.monotonic()
+                                    if user_buf:
+                                        full_user = "".join(user_buf).strip()
+                                        user_buf.clear()
+                                        if full_user:
+                                            print(f"\n You: {full_user}")
+                                    if model_buf:
+                                        full_model = "".join(model_buf).strip()
+                                        model_buf.clear()
+                                        if full_model:
+                                            print(f"\n Jarvis: {full_model}\n")
+                                    model_responding["active"] = False
+                                    turn_start = None
+                                    first_audio_logged = False
+
+                                    if session_outcome["action"] in ("sleep", "exit"):
+                                        while player.is_playing:
+                                            await asyncio.sleep(0.05)
+                                        stop_event.set()
+                                        break
+
+                            if not stop_event.is_set():
+                                print("\n Listening... (Mic is active)")
+
+                    sender_task = asyncio.create_task(mic_sender_loop())
+                    receiver_task = asyncio.create_task(receiver_loop())
+
+                    done, pending = await asyncio.wait(
+                        [sender_task, receiver_task],
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    stop_event.set()
+                    for task in pending:
+                        task.cancel()
+                        try:
+                            await task
+                        except asyncio.CancelledError:
+                            pass
+
+                    # Propagate any unexpected exception from completed task to trigger reconnect
+                    for task in done:
+                        if not task.cancelled():
+                            exc = task.exception()
+                            if exc is not None:
+                                raise exc
+
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                if session_outcome["action"] is not None:
+                    break
+                reconnect_attempts += 1
+                if reconnect_attempts <= MAX_RECONNECT_ATTEMPTS:
+                    print(
+                        f"\n [Gemini Live] Connection interrupted ({e}). "
+                        f"Reconnecting ({reconnect_attempts}/{MAX_RECONNECT_ATTEMPTS})..."
+                    )
+                    await asyncio.sleep(1.0)
+                else:
+                    print(
+                        f"\n [Gemini Live] Could not reconnect after {MAX_RECONNECT_ATTEMPTS} "
+                        f"attempts ({e}). Returning to wake-word standby."
+                    )
+                    break
+
+    finally:
+        try:
+            mic_stream.stop()
+            mic_stream.close()
+        except Exception:
+            pass
+        player.stop()
+
+    return session_outcome["action"] or "sleep"
