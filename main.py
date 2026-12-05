@@ -100,32 +100,52 @@ def main():
     print("=" * 60)
 
     if USE_GEMINI_LIVE:
+        import sys
+        import threading
+        from PySide6.QtWidgets import QApplication
+        from core.avatar_ui import AvatarBridge, JarvisAvatar
         from core.live_session import run_live_conversation
         from core.speaker_id import _init_speaker_model
 
-        # Pre-load ECAPA-TDNN voice biometrics once at startup to avoid first-wake lag
-        _init_speaker_model()
+        # Show avatar immediately on startup; load heavy AI/biometric models in background thread
+        app = QApplication(sys.argv)
+        avatar = JarvisAvatar()
+        bridge = AvatarBridge()
+        bridge.state_changed.connect(avatar.set_state)
+        bridge.mouth_changed.connect(avatar.set_mouth_level)
+        bridge.transcript_added.connect(avatar.add_transcript)
+        bridge.transcript_chunk.connect(avatar.append_jarvis_chunk)
+        avatar.show()
 
-        while True:
-            try:
-                wait_for_wake_word()
-                outcome = asyncio.run(
-                    run_live_conversation(
-                        desktop_controller,
-                        play_greeting=lambda: speak("Yes?"),
+        def jarvis_worker():
+            _init_speaker_model()
+            while True:
+                try:
+                    bridge.state_changed.emit("STANDBY")
+                    wait_for_wake_word()
+                    bridge.state_changed.emit("LISTENING")
+                    outcome = asyncio.run(
+                        run_live_conversation(
+                            desktop_controller,
+                            play_greeting=lambda: speak("Yes?"),
+                            on_state=bridge.state_changed.emit,
+                            on_mouth_level=bridge.mouth_changed.emit,
+                            on_transcript=bridge.transcript_added.emit,
+                            on_transcript_chunk=bridge.transcript_chunk.emit,
+                        )
                     )
-                )
-                if outcome == "exit":
-                    print("\n Goodbye!")
-                    return
-                print("\n Conversation paused. Waiting for 'Hey Jarvis'...")
-            except KeyboardInterrupt:
-                print("\n\n Jarvis stopped.")
-                break
-            except Exception as e:
-                print(f"\n Unexpected error: {e}")
-                print("Returning to wake-word standby...")
-        return
+                    if outcome == "exit":
+                        print("\n Goodbye!")
+                        app.quit()
+                        return
+                    print("\n Conversation paused. Waiting for 'Hey Jarvis'...")
+                except Exception as e:
+                    print(f"\n Unexpected error: {e}")
+                    print("Returning to wake-word standby...")
+
+        worker = threading.Thread(target=jarvis_worker, daemon=True)
+        worker.start()
+        sys.exit(app.exec())
 
     from core.listener import start_continuous_listener, speech_queue, state, clear_speech_queue
 

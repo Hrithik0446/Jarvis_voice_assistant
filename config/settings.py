@@ -46,6 +46,10 @@ GEMINI_LIVE_MODEL = os.getenv("GEMINI_LIVE_MODEL", "gemini-3.1-flash-live-previe
 GEMINI_LIVE_VOICE = os.getenv("GEMINI_LIVE_VOICE", "Aoede")
 LIVE_IDLE_TIMEOUT_SECONDS = int(os.getenv("LIVE_IDLE_TIMEOUT_SECONDS", "300"))
 
+# Long-Term Personal Memory
+MEMORY_FILE_PATH = BASE_DIR / "config" / "jarvis_memory.json"
+CONVERSATION_HISTORY_PATH = BASE_DIR / "config" / "jarvis_conversations.json"
+
 # Human-like Conversational Persona
 SYSTEM_PROMPT = (
     "You are Jarvis, a companion voice assistant with a genuine, warm, and natural personality. "

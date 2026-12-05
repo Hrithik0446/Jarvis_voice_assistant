@@ -22,6 +22,15 @@ __pycache__/
 *.wav
 *.mp3
 
+# Personal Memory & Local Databases
+config/jarvis_memory.json
+config/jarvis_conversations.json
+*.db
+
+# Large 3D VRM Models
+*.vrm
+*.vrma
+
 # IDE & OS files
 .vscode/
 .idea/

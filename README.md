@@ -1,6 +1,6 @@
 # Jarvis - Intelligent Real-Time Voice Assistant
 
-A low-latency, modular Windows personal voice assistant engineered for natural, phone-call-like back-and-forth conversation. Powered by **Gemini Live API** native speech-to-speech streaming, gated by **on-device neural wake-word detection**, **owner voice biometrics**, **acoustic noise filtering**, and **safe Windows desktop automation**.
+A low-latency, modular Windows personal voice assistant engineered for natural, phone-call-like back-and-forth conversation. Powered by **Gemini Live API** native speech-to-speech streaming, gated by **on-device neural wake-word detection**, **owner voice biometrics**, **long-term & episodic memory**, **live screen vision**, and a **floating animated 2D desktop avatar**.
 
 ---
 
@@ -17,53 +17,42 @@ A low-latency, modular Windows personal voice assistant engineered for natural, 
          ├──► [ SpeechBrain ECAPA-TDNN ]    <── Per-Turn 192-dim Owner Voice Lock
          │       (Buffers ~0.42s onset; drops non-owners & speaker echo locally)
          ▼
-[ Gemini Live API (WebSocket) ]             <── Native Speech-to-Speech (gemini-3.1-flash-live-preview)
+[ Gemini Live API (WebSocket) ]             <── Native Speech-to-Speech (w/ Auto Model Fallback)
          │       ├── Live Audio Input/Output
-         │       ├── Native Function Calling (Windows Desktop Tools)
-         │       └── Live Input/Output Transcripts
+         │       ├── Long-Term & Conversation Memory (core/memory.py)
+         │       ├── Live Screen Vision (look_at_screen)
+         │       └── Native Function Calling (Windows Desktop Tools)
          ▼
-[ 24 kHz Streaming PCM Player ]             <── Instant barge-in clear on owner speech
+[ 24 kHz Streaming PCM Player ]             <── Drives Real-Time Lip-Sync + Instant Barge-In
+         │
+         ▼
+[ Floating 2D Animated Avatar ]             <── Multi-pose PySide6 UI + Manga Speech Balloon
 ```
 
-*(Legacy 3-stage pipeline: `Groq Whisper Large-v3` -> `Gemini 3.5 Flash Lite` -> `Edge-TTS` remains available as an optional mode by setting `USE_GEMINI_LIVE=false` in `.env`.)*
-
 ---
 
-## Why These Changes Were Made (Architecture Evolution)
+## Why These Changes Were Made (Latest Updates)
 
-### 1. Upgrading from Cascaded STT -> LLM -> TTS to Gemini Live API
-* **The Problem**: Previously, every conversational turn had to wait sequentially through 3 separate network/compute steps: wait for pause detection -> upload audio to **Groq Whisper** -> send text to **Gemini** -> synthesize **Edge-TTS** MP3 -> play audio. Even with fast models, the combined turnaround took **2.5s – 3.5s** per reply and lost vocal tone/nuance during transcription.
-* **The Solution**: Switched to **Gemini Live API (`gemini-3.1-flash-live-preview`)** over a persistent bidirectional WebSocket (`core/live_session.py`). Gemini hears your raw voice directly and streams 24 kHz audio back in real time, cutting turnaround latency down to **~0.8s – 1.2s** with natural expressive speech and native tool calling.
+### 1. Long-Term Personal Memory & Automatic Conversation Memory (`core/memory.py`)
+* **Why**: Previously, every time Jarvis slept or restarted, the Gemini Live WebSocket reset with a blank slate and forgot your preferences and past chats.
+* **What Changed**:
+  * **Fact Memory (`jarvis_memory.json`)**: `remember_fact`, `recall_memories`, and `forget_fact` tools save personal preferences, schedules, and notes permanently with smart deduplication.
+  * **Episodic Conversation Memory (`jarvis_conversations.json`)**: Automatically summarizes finished sessions into concise notes on sleep/exit and injects recent history into `system_instruction` at the next wake.
 
-### 2. Building Option 1: Per-Turn Owner Voice Lock
-* **The Problem**: Gemini Live API has no built-in speaker recognition—streaming raw mic audio directly into the WebSocket would let anyone in the room, TV audio, or Jarvis's own speaker output trigger and interrupt the assistant.
-* **The Solution**: Implemented a **local ECAPA-TDNN security gate** in front of the WebSocket. For each turn, Jarvis buffers only the first ~0.42s of active speech (or ~0.18s for short commands), verifies it against your `owner_voice_bank.npy`, and **only then** flushes the pre-roll + streams the rest of the sentence live to Gemini. Unauthorized voices and speaker echo are dropped locally before a single byte reaches the cloud.
+### 2. Live Screen Vision (`look_at_screen`)
+* **Why**: Needed Jarvis to see errors, code, or documents on your monitor on demand without streaming your screen 24/7.
+* **What Changed**: Added `look_at_screen()` with a double-grab display buffer flush so Gemini Live always receives the latest desktop screenshot via `send_realtime_input(video=...)`.
 
-### 3. Stability Hardening for Daily Use
-* **Pre-loaded Biometrics & Parallel Greeting**: ECAPA-TDNN now loads once at startup alongside `openWakeWord`, and `"Yes?"` plays in parallel with the WebSocket handshake—eliminating first-wake lag.
-* **5-Minute Idle Auto-Sleep (`LIVE_IDLE_TIMEOUT_SECONDS=300`)**: Automatically closes the Live WebSocket and returns to `"Hey Jarvis"` standby after 5 minutes of inactivity so idle connections don't stay open indefinitely.
-* **WebSocket Auto-Reconnect**: Silently reconnects (up to 3 attempts) if the connection drops mid-conversation due to brief Wi-Fi hiccups.
-* **Bounded Audio Queues & Safe Shutdown**: Guards `sounddevice` callbacks against full queues and closed event loops, and handles `PortAudioError` gracefully.
-* **Tuned Pause Detection**: Adjusted the verification pause window (~0.33s) so natural mid-sentence hesitations aren't split into separate turns while single-word commands (`confirm`, `yes`, `stop`) still fire fast.
+### 3. Floating Animated 2D Desktop Avatar (`core/avatar_ui.py`)
+* **Why**: Replaced the plain black console window with a lightweight, console-free (`pythonw.exe`) desktop companion.
+* **What Changed**:
+  * **Multi-Pose 2D Sprites (`assets/poses/`)**: Smooth cross-fading between *Idle*, *Thinking (hand on chin)*, *Speaking*, *Wave*, and *Pointing*, with subtle breathing scale and micro-sway.
+  * **Real-Time 24 kHz Lip-Sync**: Reads live audio RMS from `PCMAudioPlayer` via an `asyncio` poll loop (off the PortAudio C thread to keep the UI 100% responsive).
+  * **Manga-Style Speech Balloon**: Pops up above her with live streaming captions (`You:` / `Jarvis:`) while speaking and auto-hides when idle.
 
----
-
-## Key Engineering Features
-
-### 1. Neural Voice Biometrics (Speaker Verification)
-* Powered by **SpeechBrain ECAPA-TDNN** (`192-dimensional` speaker embeddings).
-* Compares incoming speech against a multi-prototype owner voice bank (`owner_voice_bank.npy`) to reject background conversations, guests, TV audio, and speaker echo.
-
-### 2. Real-Time Conversational Barge-In
-* Verified owner speech immediately clears the 24 kHz `PCMAudioPlayer` buffer and interrupts Gemini mid-sentence so you can redirect the conversation naturally.
-
-### 3. Fan Noise & Environmental Acoustic Immunity
-* Pre-processes microphone input with a continuous-state **4th-order Butterworth high-pass digital filter** at 220 Hz, eliminating low-frequency fan rumble and desk vibration.
-
-### 4. Safe Windows Desktop Automation
-* Integrated directly into Gemini Live via **native Function Calling** (`run_desktop_action`).
-* Launch/close apps (Chrome, VS Code, Notepad, etc.), open websites, search the web, control volume/mute, take screenshots, lock the PC, and schedule/cancel shutdowns.
-* Destructive actions enforce a two-stage voice confirmation (`confirm` / `cancel`).
+### 4. Automatic Multi-Model Fallback
+* **Why**: Free-tier Gemini models can hit per-minute or daily quota limits (`429` / `1011`).
+* **What Changed**: Added automatic fallback across `gemini-3.1-flash-live-preview` -> `gemini-3.8-live` -> `gemini-2.5-flash-native-audio-latest` -> `gemini-4-live` for Live sessions, and `gemini-3.5-flash-lite` -> `gemini-3.8-flash` -> `gemini-2.5-flash` for session summarization.
 
 ---
 
@@ -71,11 +60,15 @@ A low-latency, modular Windows personal voice assistant engineered for natural, 
 
 ```text
 Jarvis project/
+├── assets/
+│   └── poses/                 # Transparent 2D character poses (idle, thinking, speaking, wave, point)
 ├── config/
 │   ├── settings.py            # Central configuration, thresholds & Live API settings
 │   └── __init__.py
 ├── core/
-│   ├── live_session.py        # Gemini Live WebSocket + Option 1 Owner Voice Lock
+│   ├── avatar_ui.py           # PySide6 floating animated avatar + manga speech balloon
+│   ├── live_session.py        # Gemini Live WebSocket + Option 1 Owner Voice Lock + Vision
+│   ├── memory.py              # Long-term fact memory + automatic session summaries
 │   ├── ai_provider.py         # Legacy stateless Gemini / OpenAI / Groq LLM client
 │   ├── desktop_tools.py       # Safe Windows desktop automation controller
 │   ├── listener.py            # Legacy Groq Whisper STT + DSP filter + barge-in
@@ -84,11 +77,11 @@ Jarvis project/
 │   ├── wake_word.py           # On-device openWakeWord engine
 │   └── __init__.py
 ├── enroll_voice.py            # Interactive CLI tool to calibrate owner voice bank
-├── main.py                    # Main assistant orchestration loop
-├── Run_Jarvis.bat             # 1-click desktop launcher
+├── main.py                    # Main GUI + background voice worker orchestration
+├── Run_Jarvis.bat             # 1-click console-free desktop launcher (pythonw.exe)
 ├── requirements.txt           # Project dependencies
 ├── .env.example               # Configuration template
-└── .gitignore                 # Excludes credentials, venv, and biometric data
+└── .gitignore                 # Excludes credentials, venv, memories, and biometric data
 ```
 
 ---
@@ -107,33 +100,19 @@ pip install -r requirements.txt
 ```
 
 ### 3. Configure Credentials
-Copy `.env.example` to `.env`:
-```powershell
-copy .env.example .env
-```
-Add your API key:
-* **GEMINI_API_KEY**: From [Google AI Studio](https://aistudio.google.com/)
-* **GROQ_API_KEY** *(optional, for legacy STT fallback mode)*: From [Groq Console](https://console.groq.com/)
+Copy `.env.example` to `.env` and add your `GEMINI_API_KEY` from [Google AI Studio](https://aistudio.google.com/).
 
 ### 4. Enroll Your Voice Profile (Biometrics)
-Run the enrollment tool to record and calibrate your voice prototypes:
 ```powershell
 python enroll_voice.py
 ```
-This saves your local `owner_voice_bank.npy` in `config/` (excluded from Git via `.gitignore`).
 
 ### 5. Launch Jarvis
-```powershell
-.\Run_Jarvis.bat
-```
-or
-```powershell
-python main.py
-```
-* Say **"Hey Jarvis"** to wake the assistant.
-* Continue speaking back-and-forth naturally.
-* Say **"go to sleep"** or **"goodbye"** to pause (or let it auto-sleep after 5 minutes idle).
-* Say **"quit"** or **"exit"** to shut down.
+Double-click **`Run_Jarvis.bat`** (or run `python main.py`):
+* Say **"Hey Jarvis"** to wake her up.
+* Speak naturally back-and-forth, or ask *"Look at my screen"*.
+* Say **"go to sleep"** or **"goodbye"** to pause (or auto-sleep after 5 minutes idle).
+* Say **"quit"** or **"exit"** (or right-click her -> **Quit Jarvis**) to close.
 
 ---
 

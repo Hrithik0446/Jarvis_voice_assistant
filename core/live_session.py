@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import io
 import os
 import re
 import threading
@@ -12,6 +13,7 @@ from typing import Callable
 import numpy as np
 import scipy.signal as signal
 import sounddevice as sd
+from PIL import ImageGrab
 from google import genai
 from google.genai import types
 
@@ -26,6 +28,14 @@ from config.settings import (
     SYSTEM_PROMPT,
 )
 from core.desktop_tools import DesktopController
+from core.memory import (
+    forget_fact as _forget_fact,
+    get_memory_context,
+    get_recent_conversations_context,
+    recall_memories as _recall_memories,
+    remember_fact as _remember_fact,
+    save_conversation_summary,
+)
 from core.speaker_id import _init_speaker_model, verify_speaker
 
 FRAME_SAMPLES = 480  # 30 ms at 16 kHz
@@ -37,10 +47,19 @@ MAX_RECONNECT_ATTEMPTS = 3
 class PCMAudioPlayer:
     """Lock-free/thread-safe 24 kHz PCM streaming audio player with instant barge-in clear."""
 
-    def __init__(self, samplerate: int = OUTPUT_SAMPLE_RATE):
+    def __init__(
+        self,
+        samplerate: int = OUTPUT_SAMPLE_RATE,
+        on_mouth_level: Callable[[float], None] | None = None,
+        on_playing_changed: Callable[[bool], None] | None = None,
+    ):
         self._lock = threading.Lock()
         self._buf = bytearray()
         self.is_playing = False
+        self.current_mouth_level = 0.0
+        self._was_playing = False
+        self._on_mouth_level = on_mouth_level
+        self._on_playing_changed = on_playing_changed
         self._stream = sd.RawOutputStream(
             samplerate=samplerate,
             channels=1,
@@ -51,20 +70,43 @@ class PCMAudioPlayer:
 
     def _callback(self, outdata, frames, time_info, status):
         bytes_needed = frames * 2  # int16 mono
+        chunk_bytes = None
         with self._lock:
             buf_len = len(self._buf)
             if buf_len >= bytes_needed:
-                outdata[:] = self._buf[:bytes_needed]
+                chunk_bytes = bytes(self._buf[:bytes_needed])
+                outdata[:] = chunk_bytes
                 del self._buf[:bytes_needed]
                 self.is_playing = True
             elif buf_len > 0:
-                outdata[:buf_len] = self._buf
+                chunk_bytes = bytes(self._buf)
+                outdata[:buf_len] = chunk_bytes
                 outdata[buf_len:] = b"\x00" * (bytes_needed - buf_len)
                 self._buf.clear()
                 self.is_playing = True
             else:
                 outdata[:] = b"\x00" * bytes_needed
                 self.is_playing = False
+
+            playing_now = self.is_playing
+            state_flipped = playing_now != self._was_playing
+            self._was_playing = playing_now
+
+        if chunk_bytes:
+            try:
+                samples = np.frombuffer(chunk_bytes, dtype=np.int16).astype(np.float32)
+                rms = float(np.sqrt(np.mean(samples ** 2))) / 32768.0
+                self.current_mouth_level = min(1.0, rms * 6.0)
+            except Exception:
+                self.current_mouth_level = 0.0
+        else:
+            self.current_mouth_level = 0.0
+
+        if state_flipped and self._on_playing_changed:
+            try:
+                self._on_playing_changed(playing_now)
+            except Exception:
+                pass
 
     def start(self):
         self._stream.start()
@@ -86,6 +128,7 @@ class PCMAudioPlayer:
         with self._lock:
             self._buf.clear()
             self.is_playing = False
+            self.current_mouth_level = 0.0
 
 
 def _is_sleep_phrase(text: str) -> bool:
@@ -111,6 +154,26 @@ def _is_exit_phrase(text: str) -> bool:
     }
 
 
+def _capture_screen_jpeg(max_width: int = 1280) -> bytes | None:
+    """Capture the current Windows desktop as a compressed JPEG byte buffer."""
+    try:
+        try:
+            # Grab twice with a tiny gap to flush any stale Windows display buffer
+            ImageGrab.grab(all_screens=True)
+            time.sleep(0.03)
+            img = ImageGrab.grab(all_screens=True)
+        except Exception:
+            img = ImageGrab.grab()
+        if img.width > max_width:
+            ratio = max_width / img.width
+            img = img.resize((max_width, int(img.height * ratio)))
+        buf = io.BytesIO()
+        img.convert("RGB").save(buf, format="JPEG", quality=80)
+        return buf.getvalue()
+    except Exception:
+        return None
+
+
 def _safe_enqueue_frame(in_queue: asyncio.Queue[bytes], frame_bytes: bytes):
     """Put a mic frame into the bounded queue, dropping the oldest frame if full."""
     if in_queue.full():
@@ -127,6 +190,10 @@ def _safe_enqueue_frame(in_queue: asyncio.Queue[bytes], frame_bytes: bytes):
 async def run_live_conversation(
     desktop_controller: DesktopController,
     play_greeting: Callable[[], None] | None = None,
+    on_state: Callable[[str], None] | None = None,
+    on_mouth_level: Callable[[float], None] | None = None,
+    on_transcript: Callable[[str, str], None] | None = None,
+    on_transcript_chunk: Callable[[str], None] | None = None,
 ) -> str:
     """Run one active wake-word conversation using Gemini Live + Option 1 Voice Lock.
 
@@ -174,9 +241,51 @@ async def run_live_conversation(
         session_outcome["action"] = "exit"
         return "Shutting down. Say a brief goodbye."
 
+    def remember_fact(fact: str, category: str = "general") -> str:
+        """Save an important personal fact, preference, reminder, or routine into long-term memory.
+
+        Args:
+            fact: Clear self-contained statement to remember (e.g., 'User favorite color is blue').
+            category: One of 'profile', 'preference', 'schedule', 'project', 'note', or 'general'.
+        """
+        return _remember_fact(fact, category)
+
+    def recall_memories(query: str = "") -> str:
+        """Search saved long-term memories by topic or keywords (leave empty for recent memories).
+
+        Args:
+            query: Topic or keywords to search for.
+        """
+        return _recall_memories(query)
+
+    def forget_fact(query: str) -> str:
+        """Delete saved memory entries matching the given keywords.
+
+        Args:
+            query: Keywords describing what to forget.
+        """
+        return _forget_fact(query)
+
+    def look_at_screen() -> str:
+        """Capture the user's current screen so you can see what is displayed on their monitor."""
+        return "Capturing screen..."
+
+    memory_block = get_memory_context()
+    history_block = get_recent_conversations_context()
+    memory_section = ""
+    if memory_block:
+        memory_section += f"\n\n{memory_block}"
+    if history_block:
+        memory_section += f"\n\n{history_block}"
+
     live_instructions = (
-        f"{SYSTEM_PROMPT}\n\n"
-        "You have access to Windows desktop control tools via run_desktop_action. "
+        f"{SYSTEM_PROMPT}{memory_section}\n\n"
+        "You have long-term memory tools: remember_fact, recall_memories, and forget_fact. "
+        "Whenever the user shares personal info, preferences, routines, ongoing work, or says 'remember...', "
+        "call remember_fact immediately. Use recall_memories if they ask what you remember, and forget_fact if they ask to forget something.\n"
+        "You also have Live Screen Vision via look_at_screen. Whenever the user asks you to look at their screen, "
+        "read something on screen, explain an error, or asks 'what is on my screen', call look_at_screen first.\n"
+        "You also have Windows desktop control tools via run_desktop_action. "
         "Whenever the user asks to open or close an app, open a website, search the web, "
         "take a screenshot, adjust volume, mute, lock the PC, or shut down, call run_desktop_action. "
         "If run_desktop_action returns CONFIRMATION_REQUIRED, ask the user to say confirm or cancel, "
@@ -196,11 +305,29 @@ async def run_live_conversation(
                 prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=GEMINI_LIVE_VOICE)
             )
         ),
-        tools=[run_desktop_action, pause_assistant, exit_assistant],
+        tools=[
+            run_desktop_action,
+            remember_fact,
+            recall_memories,
+            forget_fact,
+            look_at_screen,
+            pause_assistant,
+            exit_assistant,
+        ],
     )
 
+    def _emit_state(st: str):
+        if on_state:
+            try:
+                on_state(st)
+            except Exception:
+                pass
+
     try:
-        player = PCMAudioPlayer(samplerate=OUTPUT_SAMPLE_RATE)
+        player = PCMAudioPlayer(
+            samplerate=OUTPUT_SAMPLE_RATE,
+            on_playing_changed=lambda playing: _emit_state("SPEAKING" if playing else "LISTENING"),
+        )
         player.start()
     except sd.PortAudioError as e:
         print(f"\n [Audio Error] Could not open speaker output device: {e}")
@@ -233,8 +360,20 @@ async def run_live_conversation(
     filter_b, filter_a = signal.butter(4, 220, btype="highpass", fs=SAMPLE_RATE)
     filter_zi = signal.lfilter_zi(filter_b, filter_a) * 0.0
 
+    live_models = list(
+        dict.fromkeys(
+            [
+                GEMINI_LIVE_MODEL,
+                "gemini-3.8-live",
+                "gemini-2.5-flash-native-audio-latest",
+                "gemini-4-live",
+            ]
+        )
+    )
+    model_idx = 0
     reconnect_attempts = 0
     last_activity = time.monotonic()
+    session_turns: list[tuple[str, str]] = []
 
     try:
         mic_stream.start()
@@ -242,9 +381,10 @@ async def run_live_conversation(
         while session_outcome["action"] is None and reconnect_attempts <= MAX_RECONNECT_ATTEMPTS:
             stop_event = asyncio.Event()
             model_responding = {"active": False}
+            active_live_model = live_models[min(model_idx, len(live_models) - 1)]
 
             try:
-                async with client.aio.live.connect(model=GEMINI_LIVE_MODEL, config=config) as session:
+                async with client.aio.live.connect(model=active_live_model, config=config) as session:
                     if greeting_future is not None:
                         try:
                             await greeting_future
@@ -261,6 +401,7 @@ async def run_live_conversation(
 
                     reconnect_attempts = 0
                     last_activity = time.monotonic()
+                    _emit_state("LISTENING")
                     print("\n [Gemini Live] Connected! Listening... (Owner Voice Lock active)")
 
                     async def mic_sender_loop():
@@ -417,6 +558,7 @@ async def run_live_conversation(
                         nonlocal last_activity
                         user_buf: list[str] = []
                         model_buf: list[str] = []
+                        pending_user_text = ""
                         turn_start: float | None = None
                         first_audio_logged = False
 
@@ -427,6 +569,7 @@ async def run_live_conversation(
 
                                 if resp.tool_call:
                                     last_activity = time.monotonic()
+                                    _emit_state("THINKING")
                                     responses = []
                                     for fc in resp.tool_call.function_calls:
                                         args = fc.args or {}
@@ -439,6 +582,46 @@ async def run_live_conversation(
                                                     bool(a.get("confirmed", False)),
                                                 ),
                                             )
+                                        elif fc.name == "remember_fact":
+                                            res = await loop.run_in_executor(
+                                                None,
+                                                lambda a=args: remember_fact(
+                                                    a.get("fact", ""),
+                                                    a.get("category", "general"),
+                                                ),
+                                            )
+                                        elif fc.name == "recall_memories":
+                                            res = await loop.run_in_executor(
+                                                None,
+                                                lambda a=args: recall_memories(
+                                                    a.get("query", ""),
+                                                ),
+                                            )
+                                        elif fc.name == "forget_fact":
+                                            res = await loop.run_in_executor(
+                                                None,
+                                                lambda a=args: forget_fact(
+                                                    a.get("query", ""),
+                                                ),
+                                            )
+                                        elif fc.name == "look_at_screen":
+                                            jpeg_bytes = await loop.run_in_executor(
+                                                None, _capture_screen_jpeg
+                                            )
+                                            if jpeg_bytes:
+                                                await session.send_realtime_input(
+                                                    video=types.Blob(
+                                                        data=jpeg_bytes, mime_type="image/jpeg"
+                                                    )
+                                                )
+                                                await asyncio.sleep(0.05)
+                                                ts = time.strftime("%H:%M:%S")
+                                                res = (
+                                                    f"Fresh screen captured at {ts} and sent to your vision input. "
+                                                    "Describe or answer based ONLY on this newest screenshot, ignoring any earlier ones."
+                                                )
+                                            else:
+                                                res = "Could not capture screen right now (display may be locked or unavailable)."
                                         elif fc.name == "pause_assistant":
                                             res = pause_assistant()
                                         elif fc.name == "exit_assistant":
@@ -475,12 +658,22 @@ async def run_live_conversation(
                                         full_user = "".join(user_buf).strip()
                                         user_buf.clear()
                                         if full_user:
+                                            pending_user_text = full_user
                                             print(f"\n You: {full_user}")
+                                            if on_transcript:
+                                                on_transcript("You", full_user)
                                             if _is_exit_phrase(full_user):
                                                 session_outcome["action"] = "exit"
                                             elif _is_sleep_phrase(full_user):
                                                 session_outcome["action"] = "sleep"
-                                    model_buf.append(sc.output_transcription.text)
+                                            if _is_exit_phrase(full_user):
+                                                session_outcome["action"] = "exit"
+                                            elif _is_sleep_phrase(full_user):
+                                                session_outcome["action"] = "sleep"
+                                    chunk = sc.output_transcription.text
+                                    model_buf.append(chunk)
+                                    if on_transcript_chunk:
+                                        on_transcript_chunk(chunk)
 
                                 if sc.model_turn:
                                     last_activity = time.monotonic()
@@ -500,12 +693,25 @@ async def run_live_conversation(
                                         full_user = "".join(user_buf).strip()
                                         user_buf.clear()
                                         if full_user:
+                                            pending_user_text = full_user
                                             print(f"\n You: {full_user}")
+                                            if on_transcript:
+                                                on_transcript("You", full_user)
+                                            if _is_exit_phrase(full_user):
+                                                session_outcome["action"] = "exit"
+                                            elif _is_sleep_phrase(full_user):
+                                                session_outcome["action"] = "sleep"
+                                    full_model = ""
                                     if model_buf:
                                         full_model = "".join(model_buf).strip()
                                         model_buf.clear()
                                         if full_model:
                                             print(f"\n Jarvis: {full_model}\n")
+                                            if on_transcript and not on_transcript_chunk:
+                                                on_transcript("Jarvis", full_model)
+                                    if pending_user_text or full_model:
+                                        session_turns.append((pending_user_text, full_model))
+                                        pending_user_text = ""
                                     model_responding["active"] = False
                                     turn_start = None
                                     first_audio_logged = False
@@ -519,14 +725,27 @@ async def run_live_conversation(
                             if not stop_event.is_set():
                                 print("\n Listening... (Mic is active)")
 
+                    async def mouth_poll_loop():
+                        was_zero = True
+                        while not stop_event.is_set():
+                            if player.is_playing and on_mouth_level:
+                                on_mouth_level(player.current_mouth_level)
+                                was_zero = False
+                            elif not was_zero and on_mouth_level:
+                                on_mouth_level(0.0)
+                                was_zero = True
+                            await asyncio.sleep(0.04)
+
                     sender_task = asyncio.create_task(mic_sender_loop())
                     receiver_task = asyncio.create_task(receiver_loop())
+                    mouth_task = asyncio.create_task(mouth_poll_loop())
 
                     done, pending = await asyncio.wait(
                         [sender_task, receiver_task],
                         return_when=asyncio.FIRST_COMPLETED,
                     )
                     stop_event.set()
+                    mouth_task.cancel()
                     for task in pending:
                         task.cancel()
                         try:
@@ -546,6 +765,23 @@ async def run_live_conversation(
             except Exception as e:
                 if session_outcome["action"] is not None:
                     break
+                err_str = str(e).lower()
+                is_quota_or_missing = any(
+                    k in err_str
+                    for k in ("quota", "429", "1011", "resource_exhausted", "not_found", "not found")
+                )
+                if is_quota_or_missing and model_idx + 1 < len(live_models):
+                    old_model = live_models[model_idx]
+                    model_idx += 1
+                    new_model = live_models[model_idx]
+                    print(
+                        f"\n [Gemini Live] Quota/limit hit on {old_model}. "
+                        f"Switching to {new_model}..."
+                    )
+                    reconnect_attempts = 0
+                    await asyncio.sleep(0.5)
+                    continue
+
                 reconnect_attempts += 1
                 if reconnect_attempts <= MAX_RECONNECT_ATTEMPTS:
                     print(
@@ -567,5 +803,10 @@ async def run_live_conversation(
         except Exception:
             pass
         player.stop()
+        if session_turns:
+            try:
+                save_conversation_summary(session_turns)
+            except Exception:
+                pass
 
     return session_outcome["action"] or "sleep"
