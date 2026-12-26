@@ -133,11 +133,11 @@ def main():
             from PySide6.QtWidgets import QApplication
             from core.avatar_ui import AvatarBridge, JarvisAvatar
 
-            wait_for_wake_word = wake_future.result().wait_for_wake_word
+            detect_wake_word = wake_future.result().detect_wake_word
             live_module = live_future.result()
             speak = speech_future.result().speak
             desktop_controller = desktop_future.result()
-        run_live_conversation = live_module.run_live_conversation
+        listen_and_run = live_module.listen_and_run
 
         # Open the microphone before showing the avatar.
         app = QApplication(sys.argv)
@@ -160,11 +160,9 @@ def main():
             while True:
                 try:
                     bridge.state_changed.emit("STANDBY")
-                    wait_for_wake_word(on_ready=ready.set)
-                    bridge.state_changed.emit("LISTENING")
                     outcome = asyncio.run(
-                        run_live_conversation(
-                            desktop_controller,
+                        listen_and_run(
+                            desktop_controller, detect_wake_word, ready.set,
                             play_greeting=lambda: speak("Yes?"),
                             on_state=bridge.state_changed.emit,
                             on_mouth_level=bridge.mouth_changed.emit,

@@ -30,12 +30,18 @@ def wait_for_wake_word(on_ready=None) -> bool:
             audio_data, _ = stream.read(CHUNK_SIZE)
             audio_frame = np.squeeze(audio_data)
 
-            prediction = _wake_model.predict(audio_frame)
-            score = float(prediction.get(WAKE_WORD, 0.0))
-
-            if score >= WAKE_THRESHOLD:
-                print(f"\n[Wake Word] Triggered! (confidence: {score:.3f})")
-                _wake_model.reset()
-                for _ in range(6):
-                    _wake_model.predict(np.zeros(CHUNK_SIZE, dtype=np.int16))
+            if detect_wake_word(audio_frame):
                 return True
+
+
+def detect_wake_word(audio_frame):
+    """Process one CHUNK_SIZE block for either microphone mode."""
+    prediction = _wake_model.predict(audio_frame)
+    score = float(prediction.get(WAKE_WORD, 0.0))
+    if score < WAKE_THRESHOLD:
+        return False
+    print(f"\n[Wake Word] Triggered! (confidence: {score:.3f})")
+    _wake_model.reset()
+    for _ in range(6):
+        _wake_model.predict(np.zeros(CHUNK_SIZE, dtype=np.int16))
+    return True

@@ -44,6 +44,10 @@ class DesktopConfirmation:
         self._expires = 0
         self._done = asyncio.Event()
 
+    @property
+    def pending(self):
+        return self._action is not None and self._clock() < self._expires
+
     def request(self, action):
         self.clear()
         self._action = action

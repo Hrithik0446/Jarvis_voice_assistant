@@ -19,6 +19,7 @@ from google.genai import types
 
 from config.settings import (
     BARGE_IN_ENERGY_THRESHOLD,
+    CHUNK_SIZE,
     GEMINI_LIVE_MODEL,
     GEMINI_LIVE_VOICE,
     LIVE_IDLE_TIMEOUT_SECONDS,
@@ -44,6 +45,7 @@ FRAME_SECONDS = FRAME_SAMPLES / SAMPLE_RATE
 OUTPUT_SAMPLE_RATE = 24000
 MAX_RECONNECT_ATTEMPTS = 3
 MIC_STALL_SECONDS = 3.0
+MIC_FLOOR_FRAMES = round(6 / FRAME_SECONDS)
 
 
 class PCMAudioPlayer:
@@ -196,6 +198,60 @@ def _safe_enqueue_frame(in_queue: asyncio.Queue[bytes], frame_bytes: bytes):
         pass
 
 
+class LiveMicrophone:
+    """Keep recording while wake detection hands off to the live session."""
+
+    def __init__(self):
+        self.stream = None
+        self.started = False
+        self.tail = b""
+
+    def open(self):
+        loop = asyncio.get_running_loop()
+        frames = self.frames = asyncio.Queue(maxsize=250)
+
+        def callback(indata, count, timing, status):
+            try:
+                loop.call_soon_threadsafe(_safe_enqueue_frame, frames, bytes(indata))
+            except RuntimeError:
+                pass  # Event loop already closed.
+
+        self.stream = sd.RawInputStream(
+            samplerate=SAMPLE_RATE, channels=1, dtype="int16",
+            blocksize=FRAME_SAMPLES, callback=callback,
+        )
+        return self.stream
+
+
+async def listen_and_run(controller, detect, on_ready, **options):
+    microphone = LiveMicrophone()
+    stream = microphone.open()
+    try:
+        stream.start()
+        microphone.started = True
+        on_ready()
+        print("\n[Wake Word] Waiting for 'Hey Jarvis'...")
+        pending = bytearray()
+        while True:
+            pending.extend(await asyncio.wait_for(microphone.frames.get(), MIC_STALL_SECONDS))
+            if len(pending) < CHUNK_SIZE * 2:
+                continue
+            block = np.frombuffer(bytes(pending[:CHUNK_SIZE * 2]), dtype=np.int16)
+            del pending[:CHUNK_SIZE * 2]
+            if detect(block):
+                break
+        # Wake blocks are 80 ms, live frames 30 ms. Keep the unconsumed
+        # samples in the boundary frame without replaying the wake word.
+        if pending:
+            microphone.tail = bytes(pending).rjust(FRAME_SAMPLES * 2, b"\x00")
+        if options.get("on_state"):
+            options["on_state"]("LISTENING")
+        return await run_live_conversation(controller, microphone=microphone, **options)
+    finally:
+        if not stream.closed:
+            stream.close()
+
+
 async def run_live_conversation(
     desktop_controller: DesktopController,
     play_greeting: Callable[[], None] | None = None,
@@ -203,6 +259,7 @@ async def run_live_conversation(
     on_mouth_level: Callable[[float], None] | None = None,
     on_transcript: Callable[[str, str], None] | None = None,
     on_transcript_chunk: Callable[[str], None] | None = None,
+    microphone: LiveMicrophone | None = None,
 ) -> str:
     """Run one active wake-word conversation using Gemini Live + Option 1 Voice Lock.
 
@@ -382,27 +439,13 @@ async def run_live_conversation(
         print(f"\n [Audio Error] Could not open speaker output device: {e}")
         return "sleep"
 
-    in_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=250)
-
-    def mic_callback(indata, frames, time_info, status):
-        if loop.is_closed():
-            return
-        try:
-            loop.call_soon_threadsafe(_safe_enqueue_frame, in_queue, bytes(indata))
-        except RuntimeError:
-            pass
-
-    def open_mic():
-        return sd.RawInputStream(
-            samplerate=SAMPLE_RATE,
-            channels=1,
-            dtype="int16",
-            blocksize=FRAME_SAMPLES,
-            callback=mic_callback,
-        )
-
+    if microphone is None:
+        microphone = LiveMicrophone()
     try:
-        mic_stream = open_mic()
+        mic_stream = microphone.stream
+        if mic_stream is None:
+            mic_stream = microphone.open()
+        in_queue = microphone.frames
     except sd.PortAudioError as e:
         print(f"\n [Audio Error] Could not open microphone input device: {e}")
         player.stop()
@@ -429,8 +472,10 @@ async def run_live_conversation(
     session_turns: list[tuple[str, str]] = []
 
     try:
-        mic_stream.start()
+        if not microphone.started:
+            mic_stream.start()
         mic_restarts = 0
+        floor_retry_used = False
         if play_greeting is not None:
             greeting_future = loop.run_in_executor(None, play_greeting)
 
@@ -465,6 +510,8 @@ async def run_live_conversation(
 
                     async def mic_sender_loop():
                         nonlocal filter_zi, last_activity, mic_stream, mic_restarts, in_queue
+                        nonlocal floor_retry_used
+                        floor_frames = 0
                         last_frame = report_at = time.monotonic()
                         peak_rms = 0.0
                         healthy_frames = 0
@@ -494,25 +541,47 @@ async def run_live_conversation(
                                 stop_event.set()
                                 break
 
+                            restart_reason = None
                             try:
-                                frame_bytes = await asyncio.wait_for(in_queue.get(), timeout=0.2)
+                                if microphone.tail:
+                                    frame_bytes, microphone.tail = microphone.tail, b""
+                                else:
+                                    frame_bytes = await asyncio.wait_for(in_queue.get(), timeout=0.2)
                             except asyncio.TimeoutError:
                                 if time.monotonic() - last_frame < MIC_STALL_SECONDS:
                                     continue
+                                restart_reason = "No input frames"
+                            else:
+                                frame_np = np.frombuffer(frame_bytes, dtype=np.int16).astype(np.float32)
+                                # Check raw PCM before filtering. Never restart just because
+                                # normal room noise is below the speech threshold.
+                                if (not floor_retry_used and state_name == "IDLE"
+                                        and not player.is_playing and not model_responding["active"]
+                                        and not desktop_confirmation.pending
+                                        and np.max(np.abs(frame_np)) <= 3):
+                                    floor_frames += 1
+                                    if floor_frames >= MIC_FLOOR_FRAMES and in_queue.empty():
+                                        restart_reason = "Sustained near-zero microphone input"
+                                        floor_retry_used = True
+                                else:
+                                    floor_frames = 0
+
+                            if restart_reason:
+                                floor_frames = 0
                                 desktop_confirmation.clear()
                                 if mic_restarts >= 2:
                                     print("[Mic] No frames after two restarts. Returning to standby.")
                                     session_outcome["action"] = "sleep"
                                     return
                                 mic_restarts += 1
-                                print(f"[Mic] No input frames. Reopening microphone ({mic_restarts}/2).")
+                                print(f"[Mic] {restart_reason}. Reopening microphone ({mic_restarts}/2).")
                                 # Never carry an approved audio stream across a device change.
                                 if state_name == "STREAMING":
                                     await session.send_realtime_input(audio_stream_end=True)
                                 try:
                                     mic_stream.close()
-                                    in_queue = asyncio.Queue(maxsize=250)
-                                    mic_stream = open_mic()
+                                    mic_stream = microphone.open()
+                                    in_queue = microphone.frames
                                     mic_stream.start()
                                 except sd.PortAudioError as error:
                                     print(f"[Mic] Reopen failed: {error}")
@@ -532,7 +601,6 @@ async def run_live_conversation(
                             healthy_frames += 1
                             if healthy_frames >= 100:
                                 mic_restarts = 0
-                            frame_np = np.frombuffer(frame_bytes, dtype=np.int16).astype(np.float32)
                             filtered_np, filter_zi = signal.lfilter(
                                 filter_b, filter_a, frame_np, zi=filter_zi
                             )
@@ -552,7 +620,7 @@ async def run_live_conversation(
                                 pre_roll.append(frame_bytes)
                                 if is_loud:
                                     state_name = "VERIFYING"
-                                    flush_frames = list(pre_roll) + [frame_bytes]
+                                    flush_frames = list(pre_roll)
                                     speech_only_frames = [frame_bytes]
                                     silence_count = 0
 
@@ -586,6 +654,7 @@ async def run_live_conversation(
                                     )
 
                                     if is_owner:
+                                        floor_retry_used = False
                                         # Include frames captured during verification only
                                         # after approval. A rejected sound must not discard
                                         # the next speaker's queued audio.
