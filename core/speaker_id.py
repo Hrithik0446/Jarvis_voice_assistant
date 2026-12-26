@@ -34,9 +34,8 @@ def _init_speaker_model():
             return
 
         model_dir = str(SPEAKER_MODEL_DIR)
-        os.makedirs(model_dir, exist_ok=True)
-
         try:
+            os.makedirs(model_dir, exist_ok=True)
             print(f"[Voice Biometrics] Loading ECAPA-TDNN speaker encoder from {model_dir}...")
             _classifier = EncoderClassifier.from_hparams(
                 source="speechbrain/spkrec-ecapa-voxceleb",
@@ -57,36 +56,37 @@ def load_owner_profile(profile_path=None):
     """Load or reload the owner voice profile or prototype bank from disk."""
     global _owner_profile, _owner_prototypes
     
-    # 1. Try owner_voice_bank.npy (Multi-prototype voice bank)
-    bank_path = Path(profile_path) if profile_path else (Path(SPEAKER_PROFILE_PATH).parent / "owner_voice_bank.npy")
-    if bank_path.exists():
-        try:
-            data = np.load(str(bank_path), allow_pickle=True).item()
-            _owner_prototypes = data.get("prototypes")
-            _owner_profile = data.get("mean_profile")
-            print(f"[Voice Biometrics] Loaded owner voice bank ({len(_owner_prototypes)} prototypes).")
-            return
-        except Exception as e:
-            print(f"[Voice Biometrics] Error loading voice bank {bank_path}: {e}")
+    _owner_profile = _owner_prototypes = None
+    path = Path(profile_path) if profile_path is not None else Path(SPEAKER_PROFILE_PATH)
+    try:
+        data = np.load(path, allow_pickle=True)
+        if data.shape == () and data.dtype == object:
+            vectors = np.asarray(data.item()["prototypes"])
+        elif data.shape == (192,):
+            vectors = data[None, :]
+        else:
+            raise ValueError("unexpected voice profile format")
+        if (vectors.ndim != 2 or vectors.shape[1] != 192 or not len(vectors)
+                or vectors.dtype.kind != "f" or not np.isfinite(vectors).all()):
+            raise ValueError("invalid speaker embeddings")
+        norms = np.linalg.norm(vectors, axis=1, keepdims=True)
+        if not np.isfinite(norms).all() or (norms <= 0).any():
+            raise ValueError("invalid speaker embedding length")
+        _owner_prototypes = vectors / norms
+        _owner_profile = _owner_prototypes.mean(axis=0)
+        print(f"[Voice Biometrics] Loaded {len(vectors)} owner voice samples.")
+    except Exception as error:
+        print(f"[Voice Biometrics] Cannot load owner voice profile: {error}")
 
-    # 2. Fallback to owner_voice_profile.npy (Single average vector)
-    path = Path(profile_path) if profile_path else Path(SPEAKER_PROFILE_PATH)
-    if path.exists():
-        try:
-            profile = np.load(str(path), allow_pickle=True)
-            if isinstance(profile, np.ndarray):
-                norm = np.linalg.norm(profile)
-                if norm > 0:
-                    _owner_profile = profile / norm
-                    _owner_prototypes = np.expand_dims(_owner_profile, axis=0)
-                    print(f"[Voice Biometrics] Loaded owner voice profile from {path.name}.")
-                    return
-        except Exception as e:
-            print(f"[Voice Biometrics] Error loading voice profile {path}: {e}")
 
-    _owner_profile = None
-    _owner_prototypes = None
-    print(f"[Voice Biometrics] Notice: Owner voice profile not found.")
+def voice_lock_error():
+    """Return the startup problem, if verification is required but unavailable."""
+    if SPEAKER_ID_ENABLED:
+        if _classifier is None:
+            return "The speaker model could not load. Check the model files and restart Jarvis."
+        if _owner_prototypes is None or not len(_owner_prototypes):
+            return "Owner voice profile missing or invalid. Restore it or run enroll_voice.py, then restart Jarvis."
+    return None
 
 
 def extract_embedding_from_audio(audio_data: sr.AudioData | np.ndarray | bytes) -> np.ndarray | None:
@@ -144,18 +144,14 @@ def verify_speaker(audio_data: sr.AudioData | np.ndarray | bytes, threshold: flo
         return True, 1.0
 
     _init_speaker_model()
-    if _classifier is None or (_owner_profile is None and _owner_prototypes is None):
-        return True, 1.0
-
-    emb = extract_embedding_from_audio(audio_data)
-    if emb is None:
+    if voice_lock_error():
         return False, 0.0
 
-    if _owner_prototypes is not None and len(_owner_prototypes) > 0:
-        sims = [float(np.dot(emb, p)) for p in _owner_prototypes]
-        best_match = max(sims)
-    else:
-        best_match = float(np.dot(emb, _owner_profile))
+    emb = extract_embedding_from_audio(audio_data)
+    if emb is None or emb.shape != (192,) or not np.isfinite(emb).all():
+        return False, 0.0
+
+    best_match = max(float(np.dot(emb, p)) for p in _owner_prototypes)
 
     active_threshold = threshold if threshold is not None else SPEAKER_ID_THRESHOLD
     is_owner = best_match >= active_threshold

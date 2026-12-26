@@ -456,7 +456,7 @@ async def run_live_conversation(
                     reconnect_attempts = 0
                     last_activity = time.monotonic()
                     _emit_state("LISTENING")
-                    print("\n [Gemini Live] Connected! Listening... (Owner Voice Lock active)")
+                    print("\n [Gemini Live] Connected! Listening...")
 
                     async def mic_sender_loop():
                         nonlocal filter_zi, last_activity

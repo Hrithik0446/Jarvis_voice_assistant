@@ -95,7 +95,7 @@ def main():
     print(" JARVIS PERSONAL VOICE ASSISTANT")
     print("=" * 60)
     if USE_GEMINI_LIVE:
-        print("Mode:      GEMINI LIVE (Native Speech-to-Speech + Owner Voice Lock)")
+        print("Mode:      GEMINI LIVE (Native Speech-to-Speech)")
         print(f"Model:     {GEMINI_LIVE_MODEL}")
         print(f"Voice:     {GEMINI_LIVE_VOICE}")
     else:
@@ -141,6 +141,12 @@ def main():
 
         # Open the microphone before showing the avatar.
         app = QApplication(sys.argv)
+        from core.speaker_id import voice_lock_error
+        error = voice_lock_error()
+        if error:
+            from PySide6.QtWidgets import QMessageBox
+            QMessageBox.critical(None, "Jarvis — Voice lock unavailable", error)
+            return
         avatar = JarvisAvatar()
         bridge = AvatarBridge()
         bridge.state_changed.connect(avatar.set_state)

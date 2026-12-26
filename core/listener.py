@@ -302,22 +302,10 @@ def _on_speech_detected(recognizer_instance, audio_data):
                 return
 
         # 3. Speaker Verification: Verify that the spoken words came from the owner's voice
-        # Confirmation and short control words (e.g. "confirm", "cancel", "yes", "no")
-        # are accepted directly within the active session without being blocked by acoustic duration limits
-        words = set(re.findall(r"\w+", raw_text.lower()))
-        is_confirm_or_control = bool(words & {
-            "confirm", "confirmed", "confirmation",
-            "cancel", "cancelled",
-            "yes", "yeah", "yep", "sure", "ok", "okay", "proceed", "continue", "correct",
-            "no", "nope",
-            "stop", "wait", "pause", "quit", "exit"
-        }) and len(words) <= 4
-
-        if not is_confirm_or_control:
-            is_owner, _ = verify_speaker(audio_data)
-            if not is_owner:
-                print(f"\n [Voice ID] Speech ignored: voice does not match owner profile.")
-                return
+        is_owner, _ = verify_speaker(audio_data)
+        if not is_owner:
+            print("[Voice ID] Speech ignored: owner verification failed.")
+            return
 
         # 4. Conversational Barge-in:
         # If the verified owner speaks while Jarvis is talking, immediately halt speech playback!
