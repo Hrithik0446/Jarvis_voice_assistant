@@ -158,12 +158,19 @@ def _capture_screen_jpeg(max_width: int = 1280) -> bytes | None:
     """Capture the current Windows desktop as a compressed JPEG byte buffer."""
     try:
         try:
-            # Grab twice with a tiny gap to flush any stale Windows display buffer
-            ImageGrab.grab(all_screens=True)
-            time.sleep(0.03)
-            img = ImageGrab.grab(all_screens=True)
+            import mss
+            from PIL import Image
+
+            with mss.mss() as sct:
+                raw = sct.grab(sct.monitors[0])
+                img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
         except Exception:
-            img = ImageGrab.grab()
+            try:
+                ImageGrab.grab(all_screens=True)
+                time.sleep(0.03)
+                img = ImageGrab.grab(all_screens=True)
+            except Exception:
+                img = ImageGrab.grab()
         if img.width > max_width:
             ratio = max_width / img.width
             img = img.resize((max_width, int(img.height * ratio)))
@@ -266,9 +273,36 @@ async def run_live_conversation(
         """
         return _forget_fact(query)
 
-    def look_at_screen() -> str:
-        """Capture the user's current screen so you can see what is displayed on their monitor."""
-        return "Capturing screen..."
+    def look_at_screen(question: str = "Describe what is currently on the screen.") -> str:
+        """Capture and analyze the user's current screen right now.
+
+        Args:
+            question: What the user wants to know about the current screen.
+        """
+        jpeg_bytes = _capture_screen_jpeg()
+        if not jpeg_bytes:
+            return "Could not capture screen right now (display may be locked or unavailable)."
+
+        vision_client = genai.Client(api_key=api_key)
+        prompt = f"Look at this fresh desktop screenshot and answer concisely in 1-3 spoken sentences: {question}"
+        for v_model in ("gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-2.5-flash"):
+            try:
+                resp = vision_client.models.generate_content(
+                    model=v_model,
+                    contents=[
+                        types.Part.from_bytes(data=jpeg_bytes, mime_type="image/jpeg"),
+                        types.Part.from_text(text=prompt),
+                    ],
+                    config=types.GenerateContentConfig(max_output_tokens=160, temperature=0.2),
+                )
+                text = (resp.text or "").strip()
+                if text:
+                    return text
+            except Exception as e:
+                if any(k in str(e).lower() for k in ("429", "quota", "resource_exhausted", "not_found")):
+                    continue
+                break
+        return "Screen captured, but vision analysis is temporarily unavailable."
 
     memory_block = get_memory_context()
     history_block = get_recent_conversations_context()
@@ -605,23 +639,10 @@ async def run_live_conversation(
                                                 ),
                                             )
                                         elif fc.name == "look_at_screen":
-                                            jpeg_bytes = await loop.run_in_executor(
-                                                None, _capture_screen_jpeg
+                                            q = args.get("question") or "".join(user_buf).strip() or pending_user_text or "Describe what is currently on the screen."
+                                            res = await loop.run_in_executor(
+                                                None, lambda query=q: look_at_screen(query)
                                             )
-                                            if jpeg_bytes:
-                                                await session.send_realtime_input(
-                                                    video=types.Blob(
-                                                        data=jpeg_bytes, mime_type="image/jpeg"
-                                                    )
-                                                )
-                                                await asyncio.sleep(0.05)
-                                                ts = time.strftime("%H:%M:%S")
-                                                res = (
-                                                    f"Fresh screen captured at {ts} and sent to your vision input. "
-                                                    "Describe or answer based ONLY on this newest screenshot, ignoring any earlier ones."
-                                                )
-                                            else:
-                                                res = "Could not capture screen right now (display may be locked or unavailable)."
                                         elif fc.name == "pause_assistant":
                                             res = pause_assistant()
                                         elif fc.name == "exit_assistant":
