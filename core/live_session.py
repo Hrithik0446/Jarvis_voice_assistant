@@ -28,6 +28,7 @@ from config.settings import (
     SYSTEM_PROMPT,
 )
 from core.desktop_tools import DesktopController
+from core.desktop_confirmation import DesktopConfirmation
 from core.memory import (
     forget_fact as _forget_fact,
     get_memory_context,
@@ -219,6 +220,7 @@ async def run_live_conversation(
     greeting_future = None
 
     session_outcome = {"action": None}  # "sleep" | "exit"
+    desktop_confirmation = DesktopConfirmation()
 
     def run_desktop_action(command: str, confirmed: bool = False) -> str:
         """Execute a Windows desktop action (open/close apps, websites, volume, screenshot, lock, shutdown).
@@ -227,15 +229,28 @@ async def run_live_conversation(
             command: Natural-language desktop command, e.g. 'open chrome', 'volume up', 'close notepad', 'take screenshot'.
             confirmed: Set to True ONLY after the user explicitly says 'confirm' for a destructive action.
         """
+        return "Desktop action is handled by the application."
+
+    async def handle_desktop_action(command: str, confirmed: bool) -> str:
         action = desktop_controller.parse(command)
         if not action:
             return f"No matching desktop action found for '{command}'."
-        if action.needs_confirmation and not confirmed:
-            return (
-                "CONFIRMATION_REQUIRED: This action can close work or change computer state. "
-                "Ask the user to say confirm to continue or cancel to stop."
-            )
-        return desktop_controller.execute(action)
+        if action.needs_confirmation:
+            if not confirmed:
+                desktop_confirmation.request(action)
+                return (
+                    "CONFIRMATION_REQUIRED: This action can close work or change computer state. "
+                    "Ask the user to say exactly 'confirm' to continue or 'cancel' to stop."
+                )
+            if not await desktop_confirmation.verify(action):
+                desktop_confirmation.clear()
+                return (
+                    "Confirmation could not be independently verified. The action was not performed. "
+                    "Ask the user to request the action again."
+                )
+        else:
+            desktop_confirmation.clear()
+        return await loop.run_in_executor(None, desktop_controller.execute, action)
 
     def pause_assistant() -> str:
         """Pause Jarvis and return to wake-word standby when the user says goodbye or go to sleep."""
@@ -548,6 +563,7 @@ async def run_live_conversation(
                                             )
 
                                         payload = b"".join(flush_frames)
+                                        desktop_confirmation.begin_audio(payload)
                                         await session.send_realtime_input(
                                             audio=types.Blob(
                                                 data=payload, mime_type="audio/pcm;rate=16000"
@@ -558,6 +574,7 @@ async def run_live_conversation(
 
                                         if short_utterance_ended:
                                             await session.send_realtime_input(audio_stream_end=True)
+                                            desktop_confirmation.finish_audio()
                                             state_name = "IDLE"
                                         else:
                                             state_name = "STREAMING"
@@ -575,6 +592,7 @@ async def run_live_conversation(
                             elif state_name == "STREAMING":
                                 last_activity = time.monotonic()
                                 stream_batch.append(frame_bytes)
+                                desktop_confirmation.append_audio(frame_bytes)
                                 if is_loud:
                                     silence_count = 0
                                 else:
@@ -591,6 +609,7 @@ async def run_live_conversation(
 
                                 if silence_count >= pause_frames_limit:
                                     await session.send_realtime_input(audio_stream_end=True)
+                                    desktop_confirmation.finish_audio()
                                     state_name = "IDLE"
                                     silence_count = 0
 
@@ -615,12 +634,9 @@ async def run_live_conversation(
                                         args = fc.args or {}
                                         print(f"\n [Tool] {fc.name}({args})")
                                         if fc.name == "run_desktop_action":
-                                            res = await loop.run_in_executor(
-                                                None,
-                                                lambda a=args: run_desktop_action(
-                                                    a.get("command", ""),
-                                                    bool(a.get("confirmed", False)),
-                                                ),
+                                            res = await handle_desktop_action(
+                                                args.get("command", ""),
+                                                args.get("confirmed") is True,
                                             )
                                         elif fc.name == "remember_fact":
                                             res = await loop.run_in_executor(
@@ -716,6 +732,7 @@ async def run_live_conversation(
 
                                 if sc.turn_complete:
                                     last_activity = time.monotonic()
+                                    desktop_confirmation.on_turn_complete()
                                     if user_buf:
                                         full_user = "".join(user_buf).strip()
                                         user_buf.clear()
@@ -790,6 +807,7 @@ async def run_live_conversation(
             except asyncio.CancelledError:
                 raise
             except Exception as e:
+                desktop_confirmation.clear()
                 if session_outcome["action"] is not None:
                     break
                 err_str = str(e).lower()
