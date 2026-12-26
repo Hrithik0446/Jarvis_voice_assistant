@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import threading
 from datetime import datetime
+from functools import wraps
 from pathlib import Path
 
 from config.settings import CONVERSATION_HISTORY_PATH, MEMORY_FILE_PATH
@@ -19,17 +21,43 @@ def _tokenize(text: str) -> set[str]:
     return set(re.findall(r"[a-z0-9]+", text.lower()))
 
 
-def _load_data(path: Path = MEMORY_FILE_PATH) -> dict:
-    if not path.exists():
-        return {"memories": []}
+_UNAVAILABLE = "Saved memories are unavailable. No changes were made."
+
+
+def _handle_storage_errors(fallback):
+    """Keep the conversation running without treating unreadable data as empty."""
+    def decorate(func):
+        @wraps(func)
+        def guarded(*args, **kwargs):
+            try:
+                return func(*args, **kwargs)
+            except (OSError, ValueError, RecursionError) as error:
+                logging.warning("Memory operation %s failed: %s", func.__name__, error)
+                return fallback
+        return guarded
+    return decorate
+
+
+def _load_data(path: Path, key: str = "memories") -> dict:
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        if isinstance(data, dict) and isinstance(data.get("memories"), list):
-            return data
-    except Exception:
-        pass
-    return {"memories": []}
+        source = path.open("r", encoding="utf-8")
+    except FileNotFoundError:
+        # Only a missing file permits starting a new store.
+        if path.is_symlink():
+            raise
+        return {key: []}
+    with source:
+        data = json.load(source)
+
+    if not isinstance(data, dict) or not isinstance(data.get(key), list):
+        raise ValueError(f"Invalid {key} store in {path.name}")
+    field = "fact" if key == "memories" else "summary"
+    for item in data[key]:
+        if not isinstance(item, dict) or not isinstance(item.get(field), str):
+            raise ValueError(f"Invalid {field} in {path.name}")
+        if key == "memories" and type(item.get("id", 0)) is not int:
+            raise ValueError(f"Invalid memory ID in {path.name}")
+    return data
 
 
 def _save_data(data: dict, path: Path = MEMORY_FILE_PATH) -> None:
@@ -40,6 +68,7 @@ def _save_data(data: dict, path: Path = MEMORY_FILE_PATH) -> None:
     os.replace(tmp_path, path)
 
 
+@_handle_storage_errors(_UNAVAILABLE)
 def remember_fact(fact: str, category: str = "general", path: Path = MEMORY_FILE_PATH) -> str:
     """Save a personal fact, preference, reminder, or context into long-term memory.
 
@@ -97,6 +126,7 @@ def remember_fact(fact: str, category: str = "general", path: Path = MEMORY_FILE
     return f"Remembered: {cleaned}"
 
 
+@_handle_storage_errors(_UNAVAILABLE)
 def recall_memories(query: str = "", path: Path = MEMORY_FILE_PATH) -> str:
     """Search long-term memory for saved facts matching a topic or query.
 
@@ -134,6 +164,7 @@ def recall_memories(query: str = "", path: Path = MEMORY_FILE_PATH) -> str:
     return "\n".join(f"- [{m.get('category', 'general')}] {m.get('fact', '')}" for m in top)
 
 
+@_handle_storage_errors(_UNAVAILABLE)
 def forget_fact(query: str, path: Path = MEMORY_FILE_PATH) -> str:
     """Remove saved memory entries matching the given keywords or description.
 
@@ -173,6 +204,7 @@ def forget_fact(query: str, path: Path = MEMORY_FILE_PATH) -> str:
     return f"Forgotten: {'; '.join(removed)}"
 
 
+@_handle_storage_errors("")
 def get_memory_context(max_items: int = 25, path: Path = MEMORY_FILE_PATH) -> str:
     """Format saved memories into a compact block for system prompt injection."""
     with _lock:
@@ -220,6 +252,7 @@ def _summarize_turns_with_gemini(turns: list[tuple[str, str]]) -> str | None:
         return None
 
 
+@_handle_storage_errors(None)
 def save_conversation_summary(
     turns: list[tuple[str, str]], path: Path = CONVERSATION_HISTORY_PATH
 ) -> None:
@@ -236,42 +269,22 @@ def save_conversation_summary(
 
     now = datetime.now().strftime("%Y-%m-%d %H:%M")
     with _lock:
-        if path.exists():
-            try:
-                with open(path, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                if not isinstance(data, dict) or not isinstance(data.get("sessions"), list):
-                    data = {"sessions": []}
-            except Exception:
-                data = {"sessions": []}
-        else:
-            data = {"sessions": []}
-
+        data = _load_data(path, "sessions")
         data["sessions"].append({"timestamp": now, "summary": summary})
         data["sessions"] = data["sessions"][-20:]
 
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = path.with_suffix(".tmp")
-        with open(tmp_path, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2, ensure_ascii=False)
-        os.replace(tmp_path, path)
+        _save_data(data, path)
 
     print(f"\n [Conversation Saved] {summary}")
 
 
+@_handle_storage_errors("")
 def get_recent_conversations_context(
     max_sessions: int = 5, path: Path = CONVERSATION_HISTORY_PATH
 ) -> str:
     """Format recent session summaries for injection into system_instruction."""
-    if not path.exists():
-        return ""
     with _lock:
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            sessions = data.get("sessions", [])
-        except Exception:
-            return ""
+        sessions = _load_data(path, "sessions")["sessions"]
 
     if not sessions:
         return ""
