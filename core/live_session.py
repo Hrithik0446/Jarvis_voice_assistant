@@ -43,6 +43,7 @@ FRAME_SAMPLES = 480  # 30 ms at 16 kHz
 FRAME_SECONDS = FRAME_SAMPLES / SAMPLE_RATE
 OUTPUT_SAMPLE_RATE = 24000
 MAX_RECONNECT_ATTEMPTS = 3
+MIC_STALL_SECONDS = 3.0
 
 
 class PCMAudioPlayer:
@@ -391,14 +392,17 @@ async def run_live_conversation(
         except RuntimeError:
             pass
 
-    try:
-        mic_stream = sd.RawInputStream(
+    def open_mic():
+        return sd.RawInputStream(
             samplerate=SAMPLE_RATE,
             channels=1,
             dtype="int16",
             blocksize=FRAME_SAMPLES,
             callback=mic_callback,
         )
+
+    try:
+        mic_stream = open_mic()
     except sd.PortAudioError as e:
         print(f"\n [Audio Error] Could not open microphone input device: {e}")
         player.stop()
@@ -426,6 +430,7 @@ async def run_live_conversation(
 
     try:
         mic_stream.start()
+        mic_restarts = 0
         if play_greeting is not None:
             greeting_future = loop.run_in_executor(None, play_greeting)
 
@@ -459,7 +464,10 @@ async def run_live_conversation(
                     print("\n [Gemini Live] Connected! Listening...")
 
                     async def mic_sender_loop():
-                        nonlocal filter_zi, last_activity
+                        nonlocal filter_zi, last_activity, mic_stream, mic_restarts, in_queue
+                        last_frame = report_at = time.monotonic()
+                        peak_rms = 0.0
+                        healthy_frames = 0
                         state_name = "IDLE"
                         pre_roll: collections.deque[bytes] = collections.deque(maxlen=12)  # 360 ms
                         flush_frames: list[bytes] = []
@@ -489,8 +497,41 @@ async def run_live_conversation(
                             try:
                                 frame_bytes = await asyncio.wait_for(in_queue.get(), timeout=0.2)
                             except asyncio.TimeoutError:
+                                if time.monotonic() - last_frame < MIC_STALL_SECONDS:
+                                    continue
+                                desktop_confirmation.clear()
+                                if mic_restarts >= 2:
+                                    print("[Mic] No frames after two restarts. Returning to standby.")
+                                    session_outcome["action"] = "sleep"
+                                    return
+                                mic_restarts += 1
+                                print(f"[Mic] No input frames. Reopening microphone ({mic_restarts}/2).")
+                                # Never carry an approved audio stream across a device change.
+                                if state_name == "STREAMING":
+                                    await session.send_realtime_input(audio_stream_end=True)
+                                try:
+                                    mic_stream.close()
+                                    in_queue = asyncio.Queue(maxsize=250)
+                                    mic_stream = open_mic()
+                                    mic_stream.start()
+                                except sd.PortAudioError as error:
+                                    print(f"[Mic] Reopen failed: {error}")
+                                    session_outcome["action"] = "sleep"
+                                    return
+                                state_name = "IDLE"
+                                pre_roll.clear()
+                                flush_frames.clear()
+                                speech_only_frames.clear()
+                                stream_batch.clear()
+                                silence_count = healthy_frames = 0
+                                filter_zi.fill(0)
+                                last_frame = time.monotonic()
                                 continue
 
+                            last_frame = time.monotonic()
+                            healthy_frames += 1
+                            if healthy_frames >= 100:
+                                mic_restarts = 0
                             frame_np = np.frombuffer(frame_bytes, dtype=np.int16).astype(np.float32)
                             filtered_np, filter_zi = signal.lfilter(
                                 filter_b, filter_a, frame_np, zi=filter_zi
@@ -501,6 +542,11 @@ async def run_live_conversation(
                                 BARGE_IN_ENERGY_THRESHOLD if player.is_playing else STT_ENERGY_THRESHOLD
                             )
                             is_loud = filtered_rms > active_thresh
+                            peak_rms = max(peak_rms, filtered_rms)
+                            if last_frame - report_at >= 10:
+                                print(f"[Mic] {state_name}, peak RMS {peak_rms:.0f}, threshold {active_thresh}")
+                                report_at = last_frame
+                                peak_rms = 0.0
 
                             if state_name == "IDLE":
                                 pre_roll.append(frame_bytes)
