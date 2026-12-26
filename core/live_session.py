@@ -337,13 +337,21 @@ async def run_live_conversation(
         """
         return _recall_memories(query)
 
+    session_filters: set[str] = set()
+
     def forget_fact(query: str) -> str:
         """Delete saved memory entries matching the given keywords.
 
         Args:
             query: Keywords describing what to forget.
         """
-        return _forget_fact(query)
+        result = _forget_fact(query, session_filters=session_filters)
+        if session_filters:
+            # Reconnects reuse this configuration, including the original memory snapshot.
+            config.system_instruction = live_instructions.replace(
+                memory_section, build_memory_section(), 1
+            ) if memory_section else live_instructions
+        return result
 
     def look_at_screen(question: str = "Describe what is currently on the screen.") -> str:
         """Capture and analyze the user's current screen right now.
@@ -376,19 +384,19 @@ async def run_live_conversation(
                 break
         return "Screen captured, but vision analysis is temporarily unavailable."
 
-    memory_block = get_memory_context()
-    history_block = get_recent_conversations_context()
-    memory_section = ""
-    if memory_block:
-        memory_section += f"\n\n{memory_block}"
-    if history_block:
-        memory_section += f"\n\n{history_block}"
+    def build_memory_section():
+        blocks = (get_memory_context(), get_recent_conversations_context())
+        return "".join(f"\n\n{block}" for block in blocks if block)
+
+    memory_section = build_memory_section()
 
     live_instructions = (
         f"{SYSTEM_PROMPT}{memory_section}\n\n"
         "You have long-term memory tools: remember_fact, recall_memories, and forget_fact. "
         "Whenever the user shares personal info, preferences, routines, ongoing work, or says 'remember...', "
         "call remember_fact immediately. Use recall_memories if they ask what you remember, and forget_fact if they ask to forget something.\n"
+        "After forgetting, do not repeat or restore the deleted information from earlier context. "
+        "Only save it again if explicitly requested.\n"
         "You also have Live Screen Vision via look_at_screen. Whenever the user asks you to look at their screen, "
         "read something on screen, explain an error, or asks 'what is on my screen', call look_at_screen first.\n"
         "You also have Windows desktop control tools via run_desktop_action. "
@@ -965,7 +973,7 @@ async def run_live_conversation(
         player.stop()
         if session_turns:
             try:
-                save_conversation_summary(session_turns)
+                save_conversation_summary(session_turns, session_filters=session_filters)
             except Exception:
                 pass
 

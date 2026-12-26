@@ -164,44 +164,66 @@ def recall_memories(query: str = "", path: Path = MEMORY_FILE_PATH) -> str:
     return "\n".join(f"- [{m.get('category', 'general')}] {m.get('fact', '')}" for m in top)
 
 
+def _phrase(text):
+    # Treat punctuation and whitespace between words alike, never match substrings.
+    words = re.findall(r"\w+", text)
+    if not words:
+        raise ValueError("No searchable words")
+    return re.compile(r"(?<!\w)" + r"\W+".join(words) + r"(?!\w)", re.I)
+
+
+def _redact(text, phrases):
+    for phrase in sorted(phrases, key=len, reverse=True):
+        text = _phrase(phrase).sub("[removed]", text)
+    return text
+
+
 @_handle_storage_errors(_UNAVAILABLE)
-def forget_fact(query: str, path: Path = MEMORY_FILE_PATH) -> str:
-    """Remove saved memory entries matching the given keywords or description.
-
-    Args:
-        query: Keywords describing the memory to forget/delete.
-    """
+def forget_fact(query: str, path: Path = MEMORY_FILE_PATH, *,
+                history_path: Path | None = None, session_filters: set[str] | None = None) -> str:
+    """Forget a phrase in saved facts, history and the current session."""
     q = (query or "").strip()
-    if not q:
+    if not re.search(r"\w", q):
         return "Please specify what you want me to forget."
-
-    q_tokens = _tokenize(q)
-    removed: list[str] = []
-
+    if history_path is None:
+        history_path = (CONVERSATION_HISTORY_PATH if path == MEMORY_FILE_PATH
+                        else path.with_name(CONVERSATION_HISTORY_PATH.name))
+    match = _phrase(q)
     with _lock:
+        # Validate both stores before changing either one.
         data = _load_data(path)
-        kept = []
-        for m in data["memories"]:
-            fact_text = m.get("fact", "")
-            tokens = _tokenize(fact_text)
-            is_match = (q.lower() in fact_text.lower()) or (
-                bool(q_tokens) and len(q_tokens & tokens) >= max(1, min(2, len(q_tokens)))
-                and len(q_tokens & tokens) / len(q_tokens) >= 0.6
-            )
-            if is_match:
-                removed.append(fact_text)
-            else:
-                kept.append(m)
+        history = _load_data(history_path, "sessions")
+        removed = [m for m in data["memories"] if match.search(m["fact"])]
+        phrases = {q}
+        for item in removed:
+            fact = item["fact"]
+            phrases.add(fact)
+            # A request by label ("secret code word") must also cover the value.
+            parts = re.split(r"\s+is\s+|:\s+", fact, maxsplit=1, flags=re.I)
+            if len(parts) == 2 and match.search(parts[0]) and re.search(r"\w", parts[1]):
+                phrases.add(parts[1])
 
+        changed = False
+        for entry in history["sessions"]:
+            original = entry["summary"]
+            entry["summary"] = _redact(original, phrases)
+            changed |= original != entry["summary"]
+        if changed:
+            _save_data(history, history_path)
+        if session_filters is not None:
+            session_filters.update(phrases)
         if removed:
-            data["memories"] = kept
-            _save_data(data, path)
+            data["memories"] = [m for m in data["memories"] if m not in removed]
+            try:
+                _save_data(data, path)
+            except OSError:
+                if changed:
+                    return "Conversation history was updated, but the saved fact could not be deleted. Please retry."
+                raise
 
-    if not removed:
+    if not removed and not changed:
         return f"No saved memory matched '{q}'."
-
-    print(f"\n [Memory Forgotten] {', '.join(removed)}")
-    return f"Forgotten: {'; '.join(removed)}"
+    return "Forgotten: matching information removed from saved memory and conversation history."
 
 
 @_handle_storage_errors("")
@@ -254,10 +276,13 @@ def _summarize_turns_with_gemini(turns: list[tuple[str, str]]) -> str | None:
 
 @_handle_storage_errors(None)
 def save_conversation_summary(
-    turns: list[tuple[str, str]], path: Path = CONVERSATION_HISTORY_PATH
+    turns: list[tuple[str, str]], path: Path = CONVERSATION_HISTORY_PATH, *, session_filters=()
 ) -> None:
     """Save a concise summary of a finished conversation session to local history."""
     cleaned_turns = [(u.strip(), a.strip()) for u, a in turns if u.strip() or a.strip()]
+    if session_filters:
+        cleaned_turns = [(_redact(u, session_filters), _redact(a, session_filters))
+                         for u, a in cleaned_turns]
     if not cleaned_turns:
         return
 
@@ -267,6 +292,7 @@ def save_conversation_summary(
         snippet = "; ".join(f"User: {u} | Jarvis: {a}" for u, a in cleaned_turns[-3:])
         summary = snippet[:400]
 
+    summary = _redact(summary, session_filters)
     now = datetime.now().strftime("%Y-%m-%d %H:%M")
     with _lock:
         data = _load_data(path, "sessions")

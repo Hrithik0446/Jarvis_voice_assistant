@@ -8,6 +8,47 @@ from core import memory
 
 
 class MemoryTests(unittest.TestCase):
+    def test_forget_preserves_unrelated_facts_and_mixed_history(self):
+        history = self.path.with_name("history.json")
+        memory.remember_fact("Code word is Zucchini", path=self.path)
+        memory.remember_fact("Code wordsmith event in Canberra", path=self.path)
+        memory.save_conversation_summary([("ZUCCHINI was the code-word. Canberra is lovely.", "OK")], history)
+        filters = set()
+        memory.forget_fact("code word", self.path, history_path=history, session_filters=filters)
+        self.assertIn("wordsmith", memory.recall_memories(path=self.path))
+        self.assertNotIn("Zucchini", self.path.read_text())
+        self.assertNotIn("zucchini", history.read_text().lower())
+        self.assertIn("Canberra is lovely.", history.read_text())
+        turns = [("Forget Zucchini", "Done. Tokyo is in Japan.")]
+        memory.save_conversation_summary(turns, history, session_filters=filters)
+        with patch.object(memory, "_summarize_turns_with_gemini",
+                          return_value="Zucchini was forgotten. Tokyo is in Japan.") as model:
+            memory.save_conversation_summary(turns, history, session_filters=filters)
+            self.assertNotIn("Zucchini", str(model.call_args))
+        self.assertNotIn("zucchini", history.read_text().lower())
+        self.assertEqual(history.read_text().count("Tokyo is in Japan."), 2)
+
+    def test_history_only_and_repeated_forget(self):
+        history = self.path.with_name("history.json")
+        memory.save_conversation_summary([("art cart", "artist")], history)
+        memory.forget_fact("art", self.path, history_path=history)
+        saved = history.read_bytes()
+        self.assertIn(b"[removed] cart", saved)
+        self.assertIn(b"artist", saved)
+        self.assertFalse(self.path.exists())
+        memory.forget_fact("art", self.path, history_path=history)
+        self.assertEqual(history.read_bytes(), saved)
+
+    def test_invalid_history_blocks_partial_deletion(self):
+        history = self.path.with_name("history.json")
+        history.write_bytes(b"{")
+        memory.remember_fact("Zucchini", path=self.path)
+        with self.assertLogs(level="WARNING"):
+            result = memory.forget_fact("Zucchini", self.path, history_path=history)
+        self.assertIn("unavailable", result)
+        self.assertIn("Zucchini", self.path.read_text())
+        self.assertEqual(history.read_bytes(), b"{")
+
     def setUp(self):
         folder = self.enterContext(tempfile.TemporaryDirectory())
         self.path = Path(folder) / "store.json"
