@@ -14,7 +14,7 @@ for _ in range(6):
     _wake_model.predict(np.zeros(CHUNK_SIZE, dtype=np.int16))
 
 
-def wait_for_wake_word() -> bool:
+def wait_for_wake_word(on_ready=None) -> bool:
     """Block until 'Hey Jarvis' is spoken."""
     print(f"\n[Wake Word] Waiting for 'Hey Jarvis'...")
 
@@ -24,6 +24,8 @@ def wait_for_wake_word() -> bool:
         dtype="int16",
         blocksize=CHUNK_SIZE
     ) as stream:
+        if on_ready is not None:
+            on_ready()
         while True:
             audio_data, _ = stream.read(CHUNK_SIZE)
             audio_frame = np.squeeze(audio_data)

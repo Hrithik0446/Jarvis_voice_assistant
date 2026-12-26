@@ -1,5 +1,13 @@
 """Jarvis Personal Voice Assistant - Entry Point."""
 
+if __name__ == "__main__":
+    from core.single_instance import acquire_instance_lock
+
+    _instance_lock = acquire_instance_lock()
+    if _instance_lock is None:
+        print("Jarvis is already running.")
+        raise SystemExit(0)
+
 import asyncio
 import os
 import re
@@ -15,20 +23,21 @@ from config.settings import (
     VOICE,
     WAKE_WORD,
 )
-from core.ai_provider import AssistantAI, AIConfigurationError
-from core.desktop_tools import DesktopController
-from core.wake_word import wait_for_wake_word
-from core.speech import speak
-
 load_dotenv()
 
-try:
-    assistant_ai = AssistantAI.from_environment()
-except AIConfigurationError as error:
-    raise RuntimeError(f"AI configuration error: {error}") from error
+if not USE_GEMINI_LIVE:
+    from core.ai_provider import AssistantAI, AIConfigurationError
+    from core.desktop_tools import DesktopController
+    from core.speech import speak
 
-MODEL = assistant_ai.model
-desktop_controller = DesktopController()
+    try:
+        assistant_ai = AssistantAI.from_environment()
+    except AIConfigurationError as error:
+        raise RuntimeError(f"AI configuration error: {error}") from error
+    MODEL = assistant_ai.model
+    desktop_controller = DesktopController()
+elif not (os.getenv("GEMINI_API_KEY") or os.getenv("AI_API_KEY")):
+    raise RuntimeError("GEMINI_API_KEY is missing in .env")
 
 messages = [
     {"role": "system", "content": SYSTEM_PROMPT}
@@ -81,6 +90,7 @@ def should_exit(text: str) -> bool:
 
 
 def main():
+    global desktop_controller, speak
     print("=" * 60)
     print(" JARVIS PERSONAL VOICE ASSISTANT")
     print("=" * 60)
@@ -102,12 +112,34 @@ def main():
     if USE_GEMINI_LIVE:
         import sys
         import threading
-        from PySide6.QtWidgets import QApplication
-        from core.avatar_ui import AvatarBridge, JarvisAvatar
-        from core.live_session import run_live_conversation
-        from core.speaker_id import _init_speaker_model
+        from concurrent.futures import ThreadPoolExecutor
+        from importlib import import_module
+        def load_live_session():
+            module = import_module("core.live_session")
+            module._init_speaker_model()
+            return module
 
-        # Show avatar immediately on startup; load heavy AI/biometric models in background thread
+        def load_desktop_controller():
+            return import_module("core.desktop_tools").DesktopController()
+
+        # Prepare all required components before showing the avatar.
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            wake_future = pool.submit(import_module, "core.wake_word")
+            live_future = pool.submit(load_live_session)
+            speech_future = pool.submit(import_module, "core.speech")
+            desktop_future = pool.submit(load_desktop_controller)
+
+            # Qt remains on the main thread while the other components load.
+            from PySide6.QtWidgets import QApplication
+            from core.avatar_ui import AvatarBridge, JarvisAvatar
+
+            wait_for_wake_word = wake_future.result().wait_for_wake_word
+            live_module = live_future.result()
+            speak = speech_future.result().speak
+            desktop_controller = desktop_future.result()
+        run_live_conversation = live_module.run_live_conversation
+
+        # Open the microphone before showing the avatar.
         app = QApplication(sys.argv)
         avatar = JarvisAvatar()
         bridge = AvatarBridge()
@@ -115,14 +147,14 @@ def main():
         bridge.mouth_changed.connect(avatar.set_mouth_level)
         bridge.transcript_added.connect(avatar.add_transcript)
         bridge.transcript_chunk.connect(avatar.append_jarvis_chunk)
-        avatar.show()
+        ready = threading.Event()
+        startup_error = []
 
         def jarvis_worker():
-            _init_speaker_model()
             while True:
                 try:
                     bridge.state_changed.emit("STANDBY")
-                    wait_for_wake_word()
+                    wait_for_wake_word(on_ready=ready.set)
                     bridge.state_changed.emit("LISTENING")
                     outcome = asyncio.run(
                         run_live_conversation(
@@ -141,12 +173,21 @@ def main():
                     print("\n Conversation paused. Waiting for 'Hey Jarvis'...")
                 except Exception as e:
                     print(f"\n Unexpected error: {e}")
+                    if not ready.is_set():
+                        startup_error.append(e)
+                        ready.set()
+                        return
                     print("Returning to wake-word standby...")
 
         worker = threading.Thread(target=jarvis_worker, daemon=True)
         worker.start()
+        ready.wait()
+        if startup_error:
+            raise RuntimeError("Could not start the wake-word listener") from startup_error[0]
+        avatar.show()
         sys.exit(app.exec())
 
+    from core.wake_word import wait_for_wake_word
     from core.listener import start_continuous_listener, speech_queue, state, clear_speech_queue
 
     while True:

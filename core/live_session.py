@@ -214,10 +214,9 @@ async def run_live_conversation(
     loop = asyncio.get_running_loop()
     await loop.run_in_executor(None, _init_speaker_model)
 
-    # Play greeting ("Yes?") in parallel while WebSocket connects
+    # Start the greeting after the microphone is recording, so speech during
+    # connection setup can be retained for owner verification.
     greeting_future = None
-    if play_greeting is not None:
-        greeting_future = loop.run_in_executor(None, play_greeting)
 
     session_outcome = {"action": None}  # "sleep" | "exit"
 
@@ -406,11 +405,14 @@ async def run_live_conversation(
     )
     model_idx = 0
     reconnect_attempts = 0
+    first_connection = True
     last_activity = time.monotonic()
     session_turns: list[tuple[str, str]] = []
 
     try:
         mic_stream.start()
+        if play_greeting is not None:
+            greeting_future = loop.run_in_executor(None, play_greeting)
 
         while session_outcome["action"] is None and reconnect_attempts <= MAX_RECONNECT_ATTEMPTS:
             stop_event = asyncio.Event()
@@ -426,12 +428,15 @@ async def run_live_conversation(
                             pass
                         greeting_future = None
 
-                    # Clear any mic frames captured while "Yes?" was playing
-                    while not in_queue.empty():
-                        try:
-                            in_queue.get_nowait()
-                        except asyncio.QueueEmpty:
-                            break
+                    # Preserve the first utterance captured while connecting.
+                    # On reconnect, discard stale audio from the broken session.
+                    if not first_connection:
+                        while not in_queue.empty():
+                            try:
+                                in_queue.get_nowait()
+                            except asyncio.QueueEmpty:
+                                break
+                    first_connection = False
 
                     reconnect_attempts = 0
                     last_activity = time.monotonic()
@@ -519,15 +524,16 @@ async def run_live_conversation(
                                         None, verify_speaker, pcm_check
                                     )
 
-                                    # Drain any frames that arrived during ECAPA-TDNN check
-                                    drained = []
-                                    while not in_queue.empty():
-                                        try:
-                                            drained.append(in_queue.get_nowait())
-                                        except asyncio.QueueEmpty:
-                                            break
-
                                     if is_owner:
+                                        # Include frames captured during verification only
+                                        # after approval. A rejected sound must not discard
+                                        # the next speaker's queued audio.
+                                        drained = []
+                                        while not in_queue.empty():
+                                            try:
+                                                drained.append(in_queue.get_nowait())
+                                            except asyncio.QueueEmpty:
+                                                break
                                         last_activity = time.monotonic()
                                         flush_frames.extend(drained)
                                         if player.is_playing or model_responding["active"]:
